@@ -180,12 +180,15 @@ class SetOptionTest(unittest.TestCase):
 
     def test_switching_reminders_back_on_cancels_the_owed_wipe(self):
         # The schedule write overwrites every row anyway, so wiping first would
-        # only undo what was just asked for.
+        # only undo what was just asked for. Cancelled on disk as well as in
+        # memory: a restart before the next save would otherwise come back
+        # still owing the wipe and take off the schedule just written.
         c = make_coordinator(options={const.CONF_MANAGE_REMINDERS: True})
         c._client.connected = False
         asyncio.run(c.async_set_option(const.CONF_MANAGE_REMINDERS, False))
         asyncio.run(c.async_set_option(const.CONF_MANAGE_REMINDERS, True))
         self.assertFalse(c.state.schedule_clear_pending)
+        self.assertFalse(c.state._store._data["schedule_clear_pending"])
 
 
 class GlowSettingsTest(unittest.TestCase):

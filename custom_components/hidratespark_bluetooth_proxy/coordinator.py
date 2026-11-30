@@ -446,8 +446,12 @@ class HidrateSparkCoordinator:
                 await self._async_clear_schedule()
                 return
             # Switched on: whatever wipe was owed is about to be overwritten by
-            # the schedule itself, so it is no longer owed.
-            self.state.schedule_clear_pending = False
+            # the schedule itself, so it is no longer owed. Saved straight away,
+            # not left in memory — a restart before the next save would leave
+            # the wipe owed and take off the schedule we are about to write.
+            if self.state.schedule_clear_pending:
+                self.state.schedule_clear_pending = False
+                await self.state.async_save()
         if self.option(CONF_MANAGE_REMINDERS):
             await self.async_sync_reminders()
 

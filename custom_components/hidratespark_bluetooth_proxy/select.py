@@ -72,7 +72,7 @@ class HidrateSparkColourSelect(_Select):
         # Only the Steel and Nordic firmware families keep a colour we can
         # write. On anything else the control shows as unavailable rather than
         # accepting a colour the bottle would refuse.
-        return self._coordinator.connected and self._coordinator.can_set_colour
+        return super().available and self._coordinator.can_set_colour
 
     @property
     def current_option(self) -> Optional[str]:
