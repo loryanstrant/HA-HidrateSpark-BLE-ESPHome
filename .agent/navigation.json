@@ -5,18 +5,20 @@
     "description": "A native Home Assistant integration for HidrateSpark smart water bottles.",
     "default_branch": "main",
     "languages": {
-      "Python": 20
+      "Python": 30
     },
     "topics": [],
     "licence": "MIT License",
-    "file_count": 38
+    "file_count": 51
   },
   "start_here": {
     "readme": "README.md",
     "agents_md": "AGENTS.md",
     "entry_points": [],
     "decision_records": [
-      "docs/decisions/0001-import-pro2-support.md"
+      "docs/decisions/0001-import-pro2-support.md",
+      "docs/decisions/0002-correct-the-sip-frame-decode.md",
+      "docs/decisions/0003-write-to-the-bottle.md"
     ],
     "build_config": [
       "custom_components/hidratespark_bluetooth_proxy/manifest.json",
@@ -58,12 +60,12 @@
     {
       "path": "CHANGELOG.md",
       "title": "Changelog",
-      "lines": 113,
+      "lines": 191,
       "headings": [
         {
           "level": 2,
-          "text": "What's new in v0.3.0",
-          "anchor": "whats-new-in-v030"
+          "text": "What's new in v0.4.0",
+          "anchor": "whats-new-in-v040"
         },
         {
           "level": 3,
@@ -77,13 +79,23 @@
         },
         {
           "level": 3,
+          "text": "Internal",
+          "anchor": "internal"
+        },
+        {
+          "level": 3,
           "text": "Upgrade notes",
           "anchor": "upgrade-notes"
         },
         {
           "level": 2,
-          "text": "What's new in v0.2.1",
-          "anchor": "whats-new-in-v021"
+          "text": "What's new in v0.3.0",
+          "anchor": "whats-new-in-v030"
+        },
+        {
+          "level": 3,
+          "text": "Added",
+          "anchor": "added-1"
         },
         {
           "level": 3,
@@ -97,13 +109,8 @@
         },
         {
           "level": 2,
-          "text": "What's new in v0.2.0",
-          "anchor": "whats-new-in-v020"
-        },
-        {
-          "level": 3,
-          "text": "Added",
-          "anchor": "added-1"
+          "text": "What's new in v0.2.1",
+          "anchor": "whats-new-in-v021"
         },
         {
           "level": 3,
@@ -114,13 +121,33 @@
           "level": 3,
           "text": "Upgrade notes",
           "anchor": "upgrade-notes-2"
+        },
+        {
+          "level": 2,
+          "text": "What's new in v0.2.0",
+          "anchor": "whats-new-in-v020"
+        },
+        {
+          "level": 3,
+          "text": "Added",
+          "anchor": "added-2"
+        },
+        {
+          "level": 3,
+          "text": "Fixed",
+          "anchor": "fixed-3"
+        },
+        {
+          "level": 3,
+          "text": "Upgrade notes",
+          "anchor": "upgrade-notes-3"
         }
       ]
     },
     {
       "path": "README.md",
       "title": "HidrateSpark — Home Assistant integration",
-      "lines": 148,
+      "lines": 203,
       "headings": [
         {
           "level": 2,
@@ -173,6 +200,21 @@
           "anchor": "entities"
         },
         {
+          "level": 3,
+          "text": "Readings",
+          "anchor": "readings"
+        },
+        {
+          "level": 3,
+          "text": "Controls",
+          "anchor": "controls"
+        },
+        {
+          "level": 2,
+          "text": "Drink reminders",
+          "anchor": "drink-reminders"
+        },
+        {
           "level": 2,
           "text": "What survives a disconnect",
           "anchor": "what-survives-a-disconnect"
@@ -186,6 +228,83 @@
           "level": 2,
           "text": "License",
           "anchor": "license"
+        }
+      ]
+    },
+    {
+      "path": "docs/PROTOCOL.md",
+      "title": "The bottle's Bluetooth protocol",
+      "lines": 294,
+      "headings": [
+        {
+          "level": 2,
+          "text": "Provenance",
+          "anchor": "provenance"
+        },
+        {
+          "level": 2,
+          "text": "Characteristics",
+          "anchor": "characteristics"
+        },
+        {
+          "level": 3,
+          "text": "Never written to",
+          "anchor": "never-written-to"
+        },
+        {
+          "level": 2,
+          "text": "The sip frame",
+          "anchor": "the-sip-frame"
+        },
+        {
+          "level": 3,
+          "text": "A real frame, decoded",
+          "anchor": "a-real-frame-decoded"
+        },
+        {
+          "level": 2,
+          "text": "Turning a frame into millilitres",
+          "anchor": "turning-a-frame-into-millilitres"
+        },
+        {
+          "level": 3,
+          "text": "Identity",
+          "anchor": "identity"
+        },
+        {
+          "level": 2,
+          "text": "Live weight",
+          "anchor": "live-weight"
+        },
+        {
+          "level": 2,
+          "text": "Charge state",
+          "anchor": "charge-state"
+        },
+        {
+          "level": 2,
+          "text": "Firmware families",
+          "anchor": "firmware-families"
+        },
+        {
+          "level": 2,
+          "text": "Commands",
+          "anchor": "commands"
+        },
+        {
+          "level": 3,
+          "text": "Glow styles and colours",
+          "anchor": "glow-styles-and-colours"
+        },
+        {
+          "level": 3,
+          "text": "The twelve schedule rows",
+          "anchor": "the-twelve-schedule-rows"
+        },
+        {
+          "level": 3,
+          "text": "The order of a reminder sync",
+          "anchor": "the-order-of-a-reminder-sync"
         }
       ]
     },
@@ -208,6 +327,85 @@
           "level": 2,
           "text": "Weight safety",
           "anchor": "weight-safety"
+        },
+        {
+          "level": 2,
+          "text": "Verification limits",
+          "anchor": "verification-limits"
+        }
+      ]
+    },
+    {
+      "path": "docs/decisions/0002-correct-the-sip-frame-decode.md",
+      "title": "ADR-0002: Decode the sip frame against the bottle's own marks",
+      "lines": 94,
+      "headings": [
+        {
+          "level": 2,
+          "text": "Decision",
+          "anchor": "decision"
+        },
+        {
+          "level": 2,
+          "text": "The three errors, and the arithmetic that proves them",
+          "anchor": "the-three-errors-and-the-arithmetic-that-proves-them"
+        },
+        {
+          "level": 2,
+          "text": "What the thirteen writes actually were",
+          "anchor": "what-the-thirteen-writes-actually-were"
+        },
+        {
+          "level": 2,
+          "text": "Compatibility and safety",
+          "anchor": "compatibility-and-safety"
+        },
+        {
+          "level": 2,
+          "text": "The one-time wipe",
+          "anchor": "the-one-time-wipe"
+        },
+        {
+          "level": 2,
+          "text": "Verification limits",
+          "anchor": "verification-limits"
+        }
+      ]
+    },
+    {
+      "path": "docs/decisions/0003-write-to-the-bottle.md",
+      "title": "ADR-0003: Write to the bottle, within a held boundary",
+      "lines": 106,
+      "headings": [
+        {
+          "level": 2,
+          "text": "Decision",
+          "anchor": "decision"
+        },
+        {
+          "level": 2,
+          "text": "What must never be written",
+          "anchor": "what-must-never-be-written"
+        },
+        {
+          "level": 2,
+          "text": "Entities, and why these shapes",
+          "anchor": "entities-and-why-these-shapes"
+        },
+        {
+          "level": 2,
+          "text": "Connection model unchanged",
+          "anchor": "connection-model-unchanged"
+        },
+        {
+          "level": 2,
+          "text": "Firmware gating and soft failure",
+          "anchor": "firmware-gating-and-soft-failure"
+        },
+        {
+          "level": 2,
+          "text": "Risks accepted",
+          "anchor": "risks-accepted"
         },
         {
           "level": 2,
@@ -278,7 +476,7 @@
     {
       "path": "info.md",
       "title": "HidrateSpark for Home Assistant",
-      "lines": 22,
+      "lines": 29,
       "headings": [
         {
           "level": 2,
@@ -302,7 +500,7 @@
             "kind": "const",
             "name": "PLATFORMS",
             "parent": "",
-            "signature": "PLATFORMS: list[Platform] = [Platform.BINARY_SENSOR, Platform.SENSOR]"
+            "signature": "PLATFORMS: list[Platform] = ["
           },
           {
             "kind": "function",
@@ -376,6 +574,12 @@
           },
           {
             "kind": "function",
+            "name": "firmware",
+            "parent": "BottleClient",
+            "signature": "firmware(self) -> Optional[protocol.Firmware]"
+          },
+          {
+            "kind": "function",
             "name": "request_force_sync",
             "parent": "BottleClient",
             "signature": "request_force_sync(self) -> None"
@@ -391,6 +595,77 @@
             "name": "run",
             "parent": "BottleClient",
             "signature": "run(self) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_find",
+            "parent": "BottleClient",
+            "signature": "async_find(self, light: int) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_calibrate_empty",
+            "parent": "BottleClient",
+            "signature": "async_calibrate_empty(self) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_calibrate_full",
+            "parent": "BottleClient",
+            "signature": "async_calibrate_full(self) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_set_colour",
+            "parent": "BottleClient",
+            "signature": "async_set_colour(self, colour: str) -> str"
+          },
+          {
+            "kind": "function",
+            "name": "async_read_colour",
+            "parent": "BottleClient",
+            "signature": "async_read_colour(self) -> Optional[str]"
+          },
+          {
+            "kind": "function",
+            "name": "async_write_day_total",
+            "parent": "BottleClient",
+            "signature": "async_write_day_total(self, total_ml: float) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_clear_schedule",
+            "parent": "BottleClient",
+            "signature": "async_clear_schedule(self) -> None"
+          }
+        ]
+      },
+      {
+        "path": "custom_components/hidratespark_bluetooth_proxy/button.py",
+        "symbols": [
+          {
+            "kind": "class",
+            "name": "HidrateSparkButtonDescription",
+            "parent": "",
+            "signature": "class HidrateSparkButtonDescription(ButtonEntityDescription)"
+          },
+          {
+            "kind": "class",
+            "name": "HidrateSparkButton",
+            "parent": "",
+            "signature": "class HidrateSparkButton(HidrateSparkEntity, ButtonEntity)"
+          },
+          {
+            "kind": "function",
+            "name": "available",
+            "parent": "HidrateSparkButton",
+            "signature": "available(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "async_press",
+            "parent": "HidrateSparkButton",
+            "signature": "async_press(self) -> None"
           }
         ]
       },
@@ -602,6 +877,54 @@
           },
           {
             "kind": "const",
+            "name": "CHAR_GLOW_NOW",
+            "parent": "",
+            "signature": "CHAR_GLOW_NOW: Final = \"a1d9a5bf-f5d8-49f3-a440-e6bf27440cb0\""
+          },
+          {
+            "kind": "const",
+            "name": "CHAR_GLOW_COLOUR",
+            "parent": "",
+            "signature": "CHAR_GLOW_COLOUR: Final = \"b810e826-cf05-4b46-a725-07bc0fa2e5d9\""
+          },
+          {
+            "kind": "const",
+            "name": "CHAR_SETTINGS",
+            "parent": "",
+            "signature": "CHAR_SETTINGS: Final = \"31fb5b6c-0166-4c97-ba1d-bf0a82fbbcb6\""
+          },
+          {
+            "kind": "const",
+            "name": "CHAR_CAPACITY",
+            "parent": "",
+            "signature": "CHAR_CAPACITY: Final = \"316c4914-1f59-462e-af06-185418674c0c\""
+          },
+          {
+            "kind": "const",
+            "name": "CHAR_RUNNING_TOTAL",
+            "parent": "",
+            "signature": "CHAR_RUNNING_TOTAL: Final = \"6ac24e8b-056c-4077-8221-8f816ade71e6\""
+          },
+          {
+            "kind": "const",
+            "name": "CHAR_FIRMWARE_UPDATE",
+            "parent": "",
+            "signature": "CHAR_FIRMWARE_UPDATE: Final = \"00060001-f8ce-11e4-abf4-0002a5d5c51b\""
+          },
+          {
+            "kind": "const",
+            "name": "CHAR_FIRMWARE_UPDATE_SMP",
+            "parent": "",
+            "signature": "CHAR_FIRMWARE_UPDATE_SMP: Final = \"da2e7828-fbce-4e01-ae9e-261174997c48\""
+          },
+          {
+            "kind": "const",
+            "name": "NEVER_WRITE",
+            "parent": "",
+            "signature": "NEVER_WRITE: Final[frozenset[str]] = frozenset("
+          },
+          {
+            "kind": "const",
             "name": "DRAIN_BYTE",
             "parent": "",
             "signature": "DRAIN_BYTE: Final = bytes([0x57])"
@@ -617,12 +940,6 @@
             "name": "MAX_SIP_PCT",
             "parent": "",
             "signature": "MAX_SIP_PCT: Final = 100"
-          },
-          {
-            "kind": "const",
-            "name": "SIP_WEIGHT_CHECK_HEADROOM",
-            "parent": "",
-            "signature": "SIP_WEIGHT_CHECK_HEADROOM: Final = 3.0"
           },
           {
             "kind": "const",
@@ -686,15 +1003,9 @@
           },
           {
             "kind": "const",
-            "name": "HANDSHAKE_COMMANDS",
+            "name": "WRITE_INTERVAL_S",
             "parent": "",
-            "signature": "HANDSHAKE_COMMANDS: Final[list[tuple[str, str]]] = ["
-          },
-          {
-            "kind": "const",
-            "name": "HANDSHAKE_INTERVAL_S",
-            "parent": "",
-            "signature": "HANDSHAKE_INTERVAL_S: Final = 0.05"
+            "signature": "WRITE_INTERVAL_S: Final = 0.05"
           },
           {
             "kind": "const",
@@ -710,15 +1021,129 @@
           },
           {
             "kind": "const",
+            "name": "SIP_DEDUP_VOLUME_TOLERANCE_ML",
+            "parent": "",
+            "signature": "SIP_DEDUP_VOLUME_TOLERANCE_ML: Final = 0.5"
+          },
+          {
+            "kind": "const",
             "name": "STORAGE_VERSION",
             "parent": "",
-            "signature": "STORAGE_VERSION: Final = 1"
+            "signature": "STORAGE_VERSION: Final = 2"
           },
           {
             "kind": "const",
             "name": "STORAGE_KEY_PREFIX",
             "parent": "",
             "signature": "STORAGE_KEY_PREFIX: Final = \"hidratespark\""
+          },
+          {
+            "kind": "const",
+            "name": "CONF_MANAGE_REMINDERS",
+            "parent": "",
+            "signature": "CONF_MANAGE_REMINDERS: Final = \"manage_reminders\""
+          },
+          {
+            "kind": "const",
+            "name": "CONF_GOAL_ML",
+            "parent": "",
+            "signature": "CONF_GOAL_ML: Final = \"goal_ml\""
+          },
+          {
+            "kind": "const",
+            "name": "CONF_FREQUENCY_MIN",
+            "parent": "",
+            "signature": "CONF_FREQUENCY_MIN: Final = \"frequency_min\""
+          },
+          {
+            "kind": "const",
+            "name": "CONF_WAKE",
+            "parent": "",
+            "signature": "CONF_WAKE: Final = \"wake\""
+          },
+          {
+            "kind": "const",
+            "name": "CONF_SLEEP",
+            "parent": "",
+            "signature": "CONF_SLEEP: Final = \"sleep\""
+          },
+          {
+            "kind": "const",
+            "name": "CONF_LIGHT",
+            "parent": "",
+            "signature": "CONF_LIGHT: Final = \"light\""
+          },
+          {
+            "kind": "const",
+            "name": "CONF_GLOW_ALWAYS",
+            "parent": "",
+            "signature": "CONF_GLOW_ALWAYS: Final = \"glow_always\""
+          },
+          {
+            "kind": "const",
+            "name": "DEFAULT_MANAGE_REMINDERS",
+            "parent": "",
+            "signature": "DEFAULT_MANAGE_REMINDERS: Final = False"
+          },
+          {
+            "kind": "const",
+            "name": "DEFAULT_GOAL_ML",
+            "parent": "",
+            "signature": "DEFAULT_GOAL_ML: Final = 2000"
+          },
+          {
+            "kind": "const",
+            "name": "DEFAULT_FREQUENCY_MIN",
+            "parent": "",
+            "signature": "DEFAULT_FREQUENCY_MIN: Final = 60"
+          },
+          {
+            "kind": "const",
+            "name": "DEFAULT_WAKE",
+            "parent": "",
+            "signature": "DEFAULT_WAKE: Final = \"07:00:00\""
+          },
+          {
+            "kind": "const",
+            "name": "DEFAULT_SLEEP",
+            "parent": "",
+            "signature": "DEFAULT_SLEEP: Final = \"22:00:00\""
+          },
+          {
+            "kind": "const",
+            "name": "DEFAULT_LIGHT",
+            "parent": "",
+            "signature": "DEFAULT_LIGHT: Final = \"high\""
+          },
+          {
+            "kind": "const",
+            "name": "DEFAULT_GLOW_ALWAYS",
+            "parent": "",
+            "signature": "DEFAULT_GLOW_ALWAYS: Final = False"
+          },
+          {
+            "kind": "const",
+            "name": "GOAL_RANGE",
+            "parent": "",
+            "signature": "GOAL_RANGE: Final[tuple[int, int, int]] = (100, 10000, 50)"
+          },
+          {
+            "kind": "const",
+            "name": "FREQUENCY_RANGE",
+            "parent": "",
+            "signature": "FREQUENCY_RANGE: Final[tuple[int, int, int]] = (0, 720, 5)"
+          },
+          {
+            "kind": "const",
+            "name": "OPTION_DEFAULTS",
+            "parent": "",
+            "signature": "OPTION_DEFAULTS: Final[dict[str, object]] ="
+          },
+          {
+            "kind": "const",
+            "name": "GATT_READ_TIMEOUT_S",
+            "parent": "",
+            "signature": "GATT_READ_TIMEOUT_S: Final = 5.0"
           }
         ]
       },
@@ -730,6 +1155,12 @@
             "name": "SIGNAL_UPDATE",
             "parent": "",
             "signature": "SIGNAL_UPDATE = f\"{DOMAIN}_update_{{entry_id}}\""
+          },
+          {
+            "kind": "const",
+            "name": "CLOCK_RESYNC_INTERVAL",
+            "parent": "",
+            "signature": "CLOCK_RESYNC_INTERVAL = timedelta(hours=24)"
           },
           {
             "kind": "class",
@@ -757,6 +1188,24 @@
           },
           {
             "kind": "function",
+            "name": "colour",
+            "parent": "HidrateSparkCoordinator",
+            "signature": "colour(self) -> Optional[str]"
+          },
+          {
+            "kind": "function",
+            "name": "can_set_colour",
+            "parent": "HidrateSparkCoordinator",
+            "signature": "can_set_colour(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "can_calibrate",
+            "parent": "HidrateSparkCoordinator",
+            "signature": "can_calibrate(self) -> bool"
+          },
+          {
+            "kind": "function",
             "name": "async_start",
             "parent": "HidrateSparkCoordinator",
             "signature": "async_start(self) -> None"
@@ -772,6 +1221,48 @@
             "name": "request_force_sync",
             "parent": "HidrateSparkCoordinator",
             "signature": "request_force_sync(self) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "option",
+            "parent": "HidrateSparkCoordinator",
+            "signature": "option(self, key: str) -> Any"
+          },
+          {
+            "kind": "function",
+            "name": "async_set_option",
+            "parent": "HidrateSparkCoordinator",
+            "signature": "async_set_option(self, key: str, value: Any) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_sync_reminders",
+            "parent": "HidrateSparkCoordinator",
+            "signature": "async_sync_reminders(self) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_find",
+            "parent": "HidrateSparkCoordinator",
+            "signature": "async_find(self) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_calibrate_empty",
+            "parent": "HidrateSparkCoordinator",
+            "signature": "async_calibrate_empty(self) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_calibrate_full",
+            "parent": "HidrateSparkCoordinator",
+            "signature": "async_calibrate_full(self) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_set_colour",
+            "parent": "HidrateSparkCoordinator",
+            "signature": "async_set_colour(self, colour: str) -> None"
           }
         ]
       },
@@ -795,6 +1286,321 @@
             "name": "available",
             "parent": "HidrateSparkEntity",
             "signature": "available(self) -> bool"
+          }
+        ]
+      },
+      {
+        "path": "custom_components/hidratespark_bluetooth_proxy/number.py",
+        "symbols": [
+          {
+            "kind": "class",
+            "name": "HidrateSparkNumberDescription",
+            "parent": "",
+            "signature": "class HidrateSparkNumberDescription(NumberEntityDescription)"
+          },
+          {
+            "kind": "class",
+            "name": "HidrateSparkNumber",
+            "parent": "",
+            "signature": "class HidrateSparkNumber(HidrateSparkEntity, NumberEntity)"
+          },
+          {
+            "kind": "function",
+            "name": "available",
+            "parent": "HidrateSparkNumber",
+            "signature": "available(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "native_value",
+            "parent": "HidrateSparkNumber",
+            "signature": "native_value(self) -> float"
+          },
+          {
+            "kind": "function",
+            "name": "async_set_native_value",
+            "parent": "HidrateSparkNumber",
+            "signature": "async_set_native_value(self, value: float) -> None"
+          }
+        ]
+      },
+      {
+        "path": "custom_components/hidratespark_bluetooth_proxy/protocol.py",
+        "symbols": [
+          {
+            "kind": "const",
+            "name": "SIP_FRAME_LENGTH",
+            "parent": "",
+            "signature": "SIP_FRAME_LENGTH: Final = 16"
+          },
+          {
+            "kind": "const",
+            "name": "SIP_FRAME_FORMAT",
+            "parent": "",
+            "signature": "SIP_FRAME_FORMAT: Final = \"<BxHiHHHH\""
+          },
+          {
+            "kind": "const",
+            "name": "MARK_MARGIN",
+            "parent": "",
+            "signature": "MARK_MARGIN: Final = 0.1"
+          },
+          {
+            "kind": "class",
+            "name": "Packet",
+            "parent": "",
+            "signature": "class Packet"
+          },
+          {
+            "kind": "function",
+            "name": "raw_key",
+            "parent": "Packet",
+            "signature": "raw_key(self) -> tuple[int, int, int, int]"
+          },
+          {
+            "kind": "function",
+            "name": "parse_packet",
+            "parent": "",
+            "signature": "parse_packet(data: bytes) -> Packet"
+          },
+          {
+            "kind": "function",
+            "name": "level_share",
+            "parent": "",
+            "signature": "level_share(level: int, low: int, high: int) -> float"
+          },
+          {
+            "kind": "function",
+            "name": "amount_ml",
+            "parent": "",
+            "signature": "amount_ml(packet: Packet, size_ml: float) -> float"
+          },
+          {
+            "kind": "function",
+            "name": "marks_usable",
+            "parent": "",
+            "signature": "marks_usable(packet: Packet) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "marked_share",
+            "parent": "",
+            "signature": "marked_share(reading: int | None, empty: int | None, full: int | None) -> float | None"
+          },
+          {
+            "kind": "function",
+            "name": "weight_reading",
+            "parent": "",
+            "signature": "weight_reading(data: bytes) -> int | None"
+          },
+          {
+            "kind": "class",
+            "name": "Firmware",
+            "parent": "",
+            "signature": "class Firmware"
+          },
+          {
+            "kind": "function",
+            "name": "parse",
+            "parent": "Firmware",
+            "signature": "parse(cls, value: bytes | bytearray | str) -> Firmware"
+          },
+          {
+            "kind": "function",
+            "name": "is_telink",
+            "parent": "Firmware",
+            "signature": "is_telink(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "is_nordic",
+            "parent": "Firmware",
+            "signature": "is_nordic(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "is_steel",
+            "parent": "Firmware",
+            "signature": "is_steel(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "acknowledges_each_sip",
+            "parent": "Firmware",
+            "signature": "acknowledges_each_sip(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "can_set_colour",
+            "parent": "Firmware",
+            "signature": "can_set_colour(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "calibrates",
+            "parent": "Firmware",
+            "signature": "calibrates(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "modern_schedule",
+            "parent": "Firmware",
+            "signature": "modern_schedule(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "history_command",
+            "parent": "",
+            "signature": "history_command(firmware: Firmware | None) -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "acknowledge_command",
+            "parent": "",
+            "signature": "acknowledge_command() -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "find_command",
+            "parent": "",
+            "signature": "find_command(light: int) -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "colour_settings",
+            "parent": "",
+            "signature": "colour_settings(current: bytes, colour: str) -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "glow_colour_bytes",
+            "parent": "",
+            "signature": "glow_colour_bytes(current: bytes, colour: str) -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "colour_name",
+            "parent": "",
+            "signature": "colour_name(data: bytes) -> str | None"
+          },
+          {
+            "kind": "function",
+            "name": "calibrate_empty_command",
+            "parent": "",
+            "signature": "calibrate_empty_command(firmware: Firmware | None) -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "calibrate_full_command",
+            "parent": "",
+            "signature": "calibrate_full_command() -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "day_total_command",
+            "parent": "",
+            "signature": "day_total_command(total_ml: float, firmware: Firmware | None) -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "goal_command",
+            "parent": "",
+            "signature": "goal_command(goal_ml: float, size_ml: float) -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "goal_glow_command",
+            "parent": "",
+            "signature": "goal_glow_command(enabled: bool) -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "sip_glow_command",
+            "parent": "",
+            "signature": "sip_glow_command(enabled: bool) -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "clock_command",
+            "parent": "",
+            "signature": "clock_command(seconds_since_midnight: int) -> bytes"
+          },
+          {
+            "kind": "function",
+            "name": "blank_schedule_rows",
+            "parent": "",
+            "signature": "blank_schedule_rows() -> list[bytes]"
+          },
+          {
+            "kind": "class",
+            "name": "GlowSettings",
+            "parent": "",
+            "signature": "class GlowSettings"
+          },
+          {
+            "kind": "function",
+            "name": "reminder_slot_count",
+            "parent": "",
+            "signature": "reminder_slot_count(glow: GlowSettings) -> int"
+          },
+          {
+            "kind": "function",
+            "name": "clear_schedule_writes",
+            "parent": "",
+            "signature": "clear_schedule_writes() -> list[tuple[str, bytes]]"
+          },
+          {
+            "kind": "function",
+            "name": "seconds_since_midnight",
+            "parent": "",
+            "signature": "seconds_since_midnight(hour: int, minute: int, second: int = 0) -> int"
+          }
+        ]
+      },
+      {
+        "path": "custom_components/hidratespark_bluetooth_proxy/select.py",
+        "symbols": [
+          {
+            "kind": "const",
+            "name": "COLOUR_DESCRIPTION",
+            "parent": "",
+            "signature": "COLOUR_DESCRIPTION = SelectEntityDescription("
+          },
+          {
+            "kind": "const",
+            "name": "LIGHT_DESCRIPTION",
+            "parent": "",
+            "signature": "LIGHT_DESCRIPTION = SelectEntityDescription("
+          },
+          {
+            "kind": "class",
+            "name": "HidrateSparkColourSelect",
+            "parent": "",
+            "signature": "class HidrateSparkColourSelect(_Select)"
+          },
+          {
+            "kind": "function",
+            "name": "available",
+            "parent": "HidrateSparkColourSelect",
+            "signature": "available(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "current_option",
+            "parent": "HidrateSparkColourSelect",
+            "signature": "current_option(self) -> Optional[str]"
+          },
+          {
+            "kind": "function",
+            "name": "async_select_option",
+            "parent": "HidrateSparkColourSelect",
+            "signature": "async_select_option(self, option: str) -> None"
+          },
+          {
+            "kind": "class",
+            "name": "HidrateSparkLightSelect",
+            "parent": "",
+            "signature": "class HidrateSparkLightSelect(_Select)"
           }
         ]
       },
@@ -830,6 +1636,12 @@
       {
         "path": "custom_components/hidratespark_bluetooth_proxy/state.py",
         "symbols": [
+          {
+            "kind": "class",
+            "name": "BottleStore",
+            "parent": "",
+            "signature": "class BottleStore(Store)"
+          },
           {
             "kind": "class",
             "name": "Sip",
@@ -874,6 +1686,18 @@
           },
           {
             "kind": "function",
+            "name": "marks_known",
+            "parent": "BottleState",
+            "signature": "marks_known(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "note_marks",
+            "parent": "BottleState",
+            "signature": "note_marks(self, mark_empty: int, mark_full: int) -> bool"
+          },
+          {
+            "kind": "function",
             "name": "update_fill_from_weight",
             "parent": "BottleState",
             "signature": "update_fill_from_weight(self, raw: int) -> bool"
@@ -888,7 +1712,7 @@
             "kind": "function",
             "name": "total_today_ml",
             "parent": "BottleState",
-            "signature": "total_today_ml(self) -> int"
+            "signature": "total_today_ml(self) -> float"
           },
           {
             "kind": "function",
@@ -909,6 +1733,82 @@
             "signature": "current_fill_pct(self) -> int"
           }
         ]
+      },
+      {
+        "path": "custom_components/hidratespark_bluetooth_proxy/switch.py",
+        "symbols": [
+          {
+            "kind": "class",
+            "name": "HidrateSparkSwitchDescription",
+            "parent": "",
+            "signature": "class HidrateSparkSwitchDescription(SwitchEntityDescription)"
+          },
+          {
+            "kind": "class",
+            "name": "HidrateSparkSwitch",
+            "parent": "",
+            "signature": "class HidrateSparkSwitch(HidrateSparkEntity, SwitchEntity)"
+          },
+          {
+            "kind": "function",
+            "name": "available",
+            "parent": "HidrateSparkSwitch",
+            "signature": "available(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "is_on",
+            "parent": "HidrateSparkSwitch",
+            "signature": "is_on(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "async_turn_on",
+            "parent": "HidrateSparkSwitch",
+            "signature": "async_turn_on(self, **kwargs: object) -> None"
+          },
+          {
+            "kind": "function",
+            "name": "async_turn_off",
+            "parent": "HidrateSparkSwitch",
+            "signature": "async_turn_off(self, **kwargs: object) -> None"
+          }
+        ]
+      },
+      {
+        "path": "custom_components/hidratespark_bluetooth_proxy/time.py",
+        "symbols": [
+          {
+            "kind": "class",
+            "name": "HidrateSparkTimeDescription",
+            "parent": "",
+            "signature": "class HidrateSparkTimeDescription(TimeEntityDescription)"
+          },
+          {
+            "kind": "class",
+            "name": "HidrateSparkTime",
+            "parent": "",
+            "signature": "class HidrateSparkTime(HidrateSparkEntity, TimeEntity)"
+          },
+          {
+            "kind": "function",
+            "name": "available",
+            "parent": "HidrateSparkTime",
+            "signature": "available(self) -> bool"
+          },
+          {
+            "kind": "function",
+            "name": "native_value",
+            "parent": "HidrateSparkTime",
+            "signature": "native_value(self) -> Optional[dt_time]"
+          },
+          {
+            "kind": "function",
+            "name": "async_set_value",
+            "parent": "HidrateSparkTime",
+            "signature": "async_set_value(self, value: dt_time) -> None"
+          }
+        ]
       }
     ]
   },
@@ -918,11 +1818,15 @@
     "tests/ha_full_stub.py",
     "tests/ha_stub.py",
     "tests/test_ble_session.py",
+    "tests/test_controls.py",
     "tests/test_day_rollover.py",
     "tests/test_frame_weights.py",
     "tests/test_identity.py",
+    "tests/test_never_write.py",
+    "tests/test_protocol.py",
     "tests/test_sip_dedup.py",
     "tests/test_sip_redrain.py",
+    "tests/test_translations.py",
     "tests/test_weight.py"
   ],
   "operations": [
@@ -937,8 +1841,8 @@
     "tracked_files_only": true
   },
   "generated": {
-    "source_commit": "bffa9d68542eac91423da0c0bc1f2060b42e8b82",
-    "content_hash": "1abfba26642a150d",
+    "source_commit": "e4240f58f4423f47739d54ab70e7f5d4e9d94472",
+    "content_hash": "f772737adf24c84f",
     "generator": "navgen"
   }
 }
