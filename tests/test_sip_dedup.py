@@ -75,10 +75,10 @@ class DedupPersistenceTest(unittest.TestCase):
             "the phantom must not be the last sip after a restart",
         )
 
-    def test_dedup_still_works_with_arrival_time_stamps(self):
-        # Sips are now stamped on arrival rather than backdated by a bogus fixed
-        # 117 s, so the re-notify vector the dedup window exists for is a repeat
-        # within a couple of seconds.
+    def test_dedup_tolerates_the_jitter_in_a_replayed_timestamp(self):
+        # A record is backdated by the "seconds ago" the bottle reports, counted
+        # from whenever the frame arrived. A replay of the same record therefore
+        # lands a second or two away from the original rather than exactly on it.
         b = new_bottle()
         ts = local_ts(2026, 6, 18, 11, 59)
         self.assertTrue(b.add_sip(Sip(timestamp=ts, volume_ml=100)))
@@ -87,6 +87,86 @@ class DedupPersistenceTest(unittest.TestCase):
             "the same record re-notified moments later is a duplicate",
         )
         self.assertEqual(b.lifetime_total_ml, 100)
+
+    def test_dedup_tolerates_a_rounding_error_in_a_fractional_amount(self):
+        # Amounts are fractional since v0.4.0, so a replayed record works out to
+        # within a rounding error of the original rather than to the same number.
+        b = new_bottle()
+        ts = local_ts(2026, 6, 18, 11, 59)
+        self.assertTrue(b.add_sip(Sip(timestamp=ts, volume_ml=157.05)))
+        self.assertFalse(
+            b.add_sip(Sip(timestamp=ts + 1, volume_ml=157.2)),
+            "the same record decoded again is a duplicate",
+        )
+        self.assertTrue(
+            b.add_sip(Sip(timestamp=ts + 1, volume_ml=160.32)),
+            "a genuinely different drink moments later is not",
+        )
+
+
+class FrameIdentityTest(unittest.TestCase):
+    """The record's own identity is what the dedup leans on first.
+
+    A bottle that never manages to pop a record off its queue re-sends it with
+    a larger "seconds ago" each time, which walks the computed timestamp
+    forward. Past the five-second window the timestamp check stops recognising
+    it, and the same mouthful would be counted again and again.
+    """
+
+    MARKS = (34677, 35626)
+    LEVELS = (35287, 35047)
+
+    def _add(self, bottle, ts, volume=157.05):
+        return bottle.add_sip(
+            Sip(timestamp=ts, volume_ml=volume),
+            level_start=self.LEVELS[0],
+            level_stop=self.LEVELS[1],
+            mark_empty=self.MARKS[0],
+            mark_full=self.MARKS[1],
+        )
+
+    def setUp(self):
+        set_now(_dt.datetime(2026, 6, 18, 12, 0, tzinfo=TZ))
+
+    def test_a_record_resent_much_later_is_still_the_same_record(self):
+        b = new_bottle()
+        ts = local_ts(2026, 6, 18, 11, 59)
+        self.assertTrue(self._add(b, ts))
+        self.assertFalse(
+            self._add(b, ts + 600),
+            "the same marks and the same levels are the same drink",
+        )
+        self.assertAlmostEqual(b.lifetime_total_ml, 157.05, places=2)
+
+    def test_a_different_drink_is_not_caught_by_it(self):
+        b = new_bottle()
+        ts = local_ts(2026, 6, 18, 11, 59)
+        self.assertTrue(self._add(b, ts))
+        self.assertTrue(
+            b.add_sip(
+                Sip(timestamp=ts + 600, volume_ml=160.32),
+                level_start=35047, level_stop=34805,
+                mark_empty=self.MARKS[0], mark_full=self.MARKS[1],
+            )
+        )
+
+    def test_the_identity_survives_a_restart(self):
+        b1 = new_bottle()
+        ts = local_ts(2026, 6, 18, 11, 59)
+        self._add(b1, ts)
+        b2 = _restart(b1)
+        self.assertFalse(
+            self._add(b2, ts + 600),
+            "a record replayed after a restart is still the same record",
+        )
+        self.assertAlmostEqual(b2.lifetime_total_ml, 157.05, places=2)
+
+    def test_a_frame_with_no_levels_falls_back_to_the_timestamp_window(self):
+        b = new_bottle()
+        ts = local_ts(2026, 6, 18, 11, 59)
+        self.assertTrue(b.add_sip(Sip(timestamp=ts, volume_ml=100)))
+        self.assertFalse(b.add_sip(Sip(timestamp=ts + 2, volume_ml=100)))
+        self.assertTrue(b.add_sip(Sip(timestamp=ts + 600, volume_ml=100)))
 
 
 if __name__ == "__main__":

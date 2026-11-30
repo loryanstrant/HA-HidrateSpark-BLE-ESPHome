@@ -88,7 +88,10 @@ class PathSelectionTest(unittest.TestCase):
         c, g = make_client(), FakeGatt(ALL_MODERN)
         asyncio.run(c._after_connect(g))
         self.assertEqual(c.handshake_path, "modern")
-        self.assertEqual(len(g.writes), len(const.HANDSHAKE_COMMANDS) + 1)  # + drain
+        # The 13-step HydroSync handshake is gone (it was somebody else's drink
+        # reminder schedule), so the only write on connect is the drain.
+        self.assertEqual(len(g.writes), 1)
+        self.assertEqual(g.writes[0], (const.CHAR_USER_DATA, const.DRAIN_BYTE))
 
     def test_handshake_skips_characteristics_the_bottle_lacks(self):
         c = make_client()
@@ -207,15 +210,49 @@ class HoldSessionTest(unittest.TestCase):
 
 
 class SipWeightsTest(unittest.TestCase):
+    """A real logged frame reaches the coordinator with all four levels.
+
+    Frame: remaining=1, pct byte=0x19 (25%), seconds_ago=4, empty mark 34677,
+    full mark 35626, level 35287 -> 35047. The amount is worked out from the
+    levels against the marks (157.0 mL of a 621 mL bottle), not from the whole
+    percent byte, which would say 155.
+    """
+
+    FRAME = bytearray.fromhex("0119ea000400000075872a8bd789e78800000000")
+
     def test_frame_weights_are_passed_to_the_coordinator(self):
         c = make_client()
         c._client = FakeGatt(ALL_MODERN)
         c._data_char = const.CHAR_USER_DATA
-        frame = bytearray.fromhex("0119ea000400000075872a8bd789e78800000000")
-        asyncio.run(c._on_data_notify(None, frame))
+        asyncio.run(c._on_data_notify(None, self.FRAME))
         args = c._on_sip.await_args.args
-        self.assertEqual(args[1], 155)
+        self.assertAlmostEqual(args[1], 157.05, places=2)
         self.assertEqual((args[4], args[5]), (35287, 35047))
+        self.assertEqual((args[6], args[7]), (34677, 35626))
+
+    def test_the_bottle_is_asked_again_so_the_queue_advances(self):
+        c = make_client()
+        g = FakeGatt(ALL_MODERN)
+        c._client = g
+        c._data_char = const.CHAR_USER_DATA
+        asyncio.run(c._on_data_notify(None, self.FRAME))
+        self.assertEqual(g.writes, [(const.CHAR_USER_DATA, const.DRAIN_BYTE)])
+
+    def test_amounts_agree_with_the_bottles_own_coarse_percent(self):
+        """The finer maths must not disagree with the bottle, only refine it.
+
+        Every logged frame's decoded amount lands within one percent of the
+        bottle (6.21 mL) of the whole-percent figure byte 1 carries. A decode
+        that drifted further than the old reading's own quantisation would be
+        measuring something else.
+        """
+        c = make_client()
+        c._client = FakeGatt(ALL_MODERN)
+        c._data_char = const.CHAR_USER_DATA
+        asyncio.run(c._on_data_notify(None, self.FRAME))
+        args = c._on_sip.await_args.args
+        coarse = self.FRAME[1] / 100 * 621
+        self.assertLess(abs(args[1] - coarse), 6.21)
 
 
 if __name__ == "__main__":

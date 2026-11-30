@@ -1,8 +1,14 @@
-"""BLE protocol layer for HidrateSpark bottles.
+"""BLE transport for HidrateSpark bottles.
 
-Implements the HydroSync 13-step handshake (DEBUG/SET_POINT writes) so newer
-firmwares stream sip notifications, with a fallback to the legacy notify-only
-characteristic for older firmwares (e.g. firmware 80.18 on nRF52832).
+Subscribes to sip notifications and asks the bottle for its stored records with
+a single history byte, chosen by firmware family. Earlier releases replayed a
+13-step handshake inherited from HydroSync, which turned out to be a schedule of
+somebody else's drink reminders rather than anything the notify stream needed;
+it is gone, and v0.4.0 clears it off the bottle once. See
+``docs/decisions/0002-correct-the-sip-frame-decode.md``.
+
+The bytes themselves live in :mod:`protocol`, which imports neither Home
+Assistant nor bleak, so every field and command is testable without a bottle.
 
 Connection establishment is delegated to bleak-retry-connector, which means the
 same code path works for both local Bluetooth adapters and Home Assistant's
@@ -12,6 +18,9 @@ Bottle generations differ in which characteristics they expose (the PRO 2 is
 the newest seen), so the data path is chosen from the GATT table the bottle
 actually presents instead of assuming one layout, and a session that goes
 silent is torn down and re-established rather than trusted.
+
+Nothing here ever writes to a characteristic in ``NEVER_WRITE``: every write
+goes through :meth:`BottleClient._write`, which refuses those four outright.
 """
 
 from __future__ import annotations
@@ -26,37 +35,55 @@ from bleak import BleakClient
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import BleakClientWithServiceCache, establish_connection
 
+from . import protocol
 from .const import (
     CHAR_BATTERY_LEVEL,
     CHAR_CAP,
     CHAR_DATA_POINT,
     CHAR_DEBUG,
+    CHAR_GLOW_COLOUR,
+    CHAR_GLOW_NOW,
     CHAR_SET_POINT,
+    CHAR_SETTINGS,
     CHAR_USER_DATA,
     CHAR_WEIGHT,
     DEVICE_INFO_CHARS,
     DRAIN_BYTE,
-    HANDSHAKE_COMMANDS,
-    HANDSHAKE_INTERVAL_S,
+    GATT_READ_TIMEOUT_S,
     KEEPALIVE_INTERVAL_S,
     KEEPALIVE_MAX_FAILURES,
     MAX_IDENTICAL_SIP_FRAMES,
     MAX_SIP_PCT,
+    NEVER_WRITE,
     REFILL_MIN_DELTA_RAW,
     REFILL_SETTLE_TIMEOUT_S,
     REFILL_STABLE_SAMPLES,
     RAW_STABLE_TOLERANCE,
-    RAW_UNITS_PER_ML,
     SESSION_STALE_S,
-    SIP_WEIGHT_CHECK_HEADROOM,
+    WRITE_INTERVAL_S,
 )
 
 _LOGGER = logging.getLogger(__name__)
 
+# A record older than this is not believable — the bottle has been seen
+# reporting single-digit seconds, and anything past a week is a corrupt field.
+_MAX_SECONDS_AGO = 7 * 24 * 3600
+
+# Where a reminder write goes, mapped from protocol's transport-free labels.
+_WRITE_TARGETS: dict[str, str] = {
+    protocol.TARGET_COMMANDS: CHAR_DEBUG,
+    protocol.TARGET_SCHEDULE: CHAR_SET_POINT,
+}
+
 # Callback signatures
-SipCallback = Callable[[float, int, int, bool, int, int], Awaitable[None]]
+SipCallback = Callable[[float, float, int, bool, int, int, int, int], Awaitable[None]]
 """await on_sip(timestamp_unix_s, volume_ml, total_reported_pct, rejected,
-weight_before_raw, weight_after_raw) — weights are 0 when the frame has none."""
+level_start, level_stop, mark_empty, mark_full).
+
+``level_start``/``level_stop`` are the bottle's sensor readings either side of
+the drink; ``mark_empty``/``mark_full`` are its own calibrated empty and full
+marks, which is the scale those levels are measured against. All four are 0 on
+a frame too short to carry them."""
 
 DeviceInfoCallback = Callable[[dict[str, str]], Awaitable[None]]
 """await on_device_info({"model": ..., "sw_version": ..., ...})."""
@@ -95,6 +122,7 @@ class BottleClient:
         ble_device_provider: Callable[[], Optional[BLEDevice]],
         anchor_exists: Callable[[], bool],
         on_device_info: Optional[DeviceInfoCallback] = None,
+        on_ready: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> None:
         self.address = address.upper().strip()
         self.name = name
@@ -107,7 +135,12 @@ class BottleClient:
         self._ble_device_provider = ble_device_provider
         self._anchor_exists = anchor_exists
         self._on_device_info = on_device_info
+        self._on_ready = on_ready
         self._device_info_read = False
+        # Parsed from CHAR_FIRMWARE_REV. Decides the history byte, which
+        # calibrate-empty byte, where the glow colour lives, and the schedule
+        # row shape. None until the first successful read.
+        self._firmware: Optional[protocol.Firmware] = None
         # Monotonic time of the last notification of any kind, for the stale-
         # session watchdog in run().
         self._last_rx = time.monotonic()
@@ -118,10 +151,10 @@ class BottleClient:
         self._handshake_path: Optional[str] = None
         self._data_char: Optional[str] = None
 
-        # Inline re-drain loop guard: track the last sip frame and how many
-        # times it has repeated, so we stop acking a record the firmware never
-        # pops instead of spinning in a write loop.
-        self._last_frame_hex: Optional[str] = None
+        # Inline re-drain loop guard: track the last record's identity and how
+        # many times it has repeated, so we stop acking a record the firmware
+        # never pops instead of spinning in a write loop.
+        self._last_frame_id: Optional[str] = None
         self._frame_repeat = 0
         # Highest running-total-percent seen so far, for the monotonic guard in
         # _on_data_notify. In-memory only: it is a corruption tripwire, not an
@@ -147,6 +180,11 @@ class BottleClient:
     @property
     def handshake_path(self) -> Optional[str]:
         return self._handshake_path
+
+    @property
+    def firmware(self) -> Optional[protocol.Firmware]:
+        """The bottle's firmware, once it has been read."""
+        return self._firmware
 
     def request_force_sync(self) -> None:
         self._force_sync.set()
@@ -289,7 +327,9 @@ class BottleClient:
         self._device_info_read = False
         # Battery: read once, then subscribe for change notifications.
         try:
-            data = await client.read_gatt_char(CHAR_BATTERY_LEVEL)
+            data = await self._read_bounded(
+                client, CHAR_BATTERY_LEVEL, "reading the battery level"
+            )
             if data:
                 pct = data[0]
                 _LOGGER.debug("battery: %d%%", pct)
@@ -304,14 +344,19 @@ class BottleClient:
         await self._read_device_info(client)
         self._log_gatt_table(client)
 
-        # Try modern handshake + USER_DATA notifications. Fall back to legacy.
+        # Try the modern USER_DATA notify path, then fall back to legacy.
         # Characteristics the bottle doesn't expose are skipped rather than
         # attempted, so a model with a different GATT layout still gets the
         # path it does support instead of failing on the first missing UUID.
+        # USER_DATA on its own has never been seen to stream: the bottles that
+        # push sips there also expose SET_POINT or DEBUG. Requiring one of them
+        # keeps a bottle with a different GATT layout on the legacy path it is
+        # known to work on, which is what the removed handshake used to decide.
         modern_ok = False
-        if self._has_char(client, CHAR_USER_DATA):
+        if self._has_char(client, CHAR_USER_DATA) and (
+            self._has_char(client, CHAR_SET_POINT) or self._has_char(client, CHAR_DEBUG)
+        ):
             try:
-                await self._handshake(client)
                 await client.start_notify(CHAR_USER_DATA, self._on_data_notify)
                 self._data_char = CHAR_USER_DATA
                 self._handshake_path = "modern"
@@ -319,7 +364,7 @@ class BottleClient:
                 _LOGGER.info("modern path active (USER_DATA notifications)")
             except Exception as err:  # noqa: BLE001
                 _LOGGER.warning(
-                    "modern handshake failed (%s); falling back to legacy", err
+                    "USER_DATA notifications failed (%s); falling back to legacy", err
                 )
 
         if not modern_ok:
@@ -356,24 +401,180 @@ class BottleClient:
         except Exception as err:  # noqa: BLE001
             _LOGGER.debug("initial drain failed: %s", err)
 
-    # ----------------------------------------------------------- handshake/drain
+        # Anything the coordinator wants done once a session is live — the
+        # one-time schedule wipe, and a reminder sync if reminders are on.
+        if self._on_ready is not None:
+            try:
+                await self._on_ready()
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("post-connect handler error: %s", err)
 
-    async def _handshake(self, client: BleakClient) -> None:
-        sent = 0
-        for target, payload_hex in HANDSHAKE_COMMANDS:
-            char = CHAR_DEBUG if target == "DEBUG" else CHAR_SET_POINT
-            if not self._has_char(client, char):
-                _LOGGER.debug("handshake: %s not exposed, skipping", target)
+    # ---------------------------------------------------------------- writes
+
+    async def _write(self, uuid: str, payload: bytes, *, response: bool = True) -> None:
+        """The only way anything in this integration writes to the bottle.
+
+        Refuses the four characteristics in ``NEVER_WRITE`` outright, so a
+        future caller cannot reach the bottle's capacity, its running total or
+        either firmware-update channel even by mistake. Held by
+        ``tests/test_never_write.py``.
+        """
+        if uuid in NEVER_WRITE:
+            raise ValueError(f"refusing to write to {uuid}: it is in NEVER_WRITE")
+        client = self._client
+        if client is None or not client.is_connected:
+            raise RuntimeError("bottle is not connected")
+        await client.write_gatt_char(uuid, payload, response=response)
+
+    async def _write_sequence(self, writes: list[tuple[str, bytes]]) -> None:
+        """Send a run of reminder writes, spaced out so none is dropped."""
+        for target, payload in writes:
+            uuid = _WRITE_TARGETS[target]
+            if not self._has_char_now(uuid):
+                _LOGGER.debug("skipping %s write: characteristic not exposed", target)
                 continue
-            await client.write_gatt_char(char, bytes.fromhex(payload_hex), response=True)
-            sent += 1
-            await asyncio.sleep(HANDSHAKE_INTERVAL_S)
-        if not sent:
-            # USER_DATA without any handshake characteristic never streams, so
-            # this is not a usable modern path; let the caller fall back.
-            raise RuntimeError("no handshake characteristic exposed")
+            await self._write(uuid, payload)
+            await asyncio.sleep(WRITE_INTERVAL_S)
+
+    def _has_char_now(self, uuid: str) -> bool:
+        client = self._client
+        return client is not None and self._has_char(client, uuid)
+
+    async def async_find(self, light: int) -> None:
+        """Make the bottle glow now, so it can be found."""
+        await self._write(CHAR_GLOW_NOW, protocol.find_command(light))
+
+    def _require_calibration(self) -> None:
+        """Refuse calibration on a firmware that was never given it.
+
+        A firmware we could not read is attempted rather than refused: the
+        bytes are harmless on a bottle that ignores them, and refusing would
+        lock out every bottle whose version string we failed to parse.
+        """
+        firmware = self._firmware
+        if firmware is not None and not firmware.calibrates:
+            raise RuntimeError(
+                f"firmware {firmware.raw} cannot set its own empty and full marks"
+            )
+
+    async def async_calibrate_empty(self) -> None:
+        """Tell the bottle it is empty now."""
+        self._require_calibration()
+        await self._write(CHAR_DEBUG, protocol.calibrate_empty_command(self._firmware))
+
+    async def async_calibrate_full(self) -> None:
+        """Tell the bottle it is full now."""
+        self._require_calibration()
+        await self._write(CHAR_DEBUG, protocol.calibrate_full_command())
+
+    async def async_set_colour(self, colour: str) -> str:
+        """Set the bottle's glow colour, read-verify-write-verify.
+
+        Steel bottles (firmware 50-59) keep the colour in the last four of
+        SETTINGS' six bytes, with the first two being the size the bottle
+        believes it is — those are preserved exactly as read. Nordic bottles
+        (80-99) keep the same pair in GLOW_COLOUR on its own. Any other
+        firmware is refused rather than guessed at.
+        """
+        if colour not in protocol.GLOW_COLOURS:
+            raise ValueError(f"unknown glow colour {colour!r}")
+        firmware = self._firmware
+        if firmware is None:
+            raise RuntimeError("firmware version unknown; refusing to write a colour")
+        if not firmware.can_set_colour:
+            raise RuntimeError(
+                f"firmware {firmware.raw} does not keep a glow colour we can set"
+            )
+        client = self._client
+        if client is None or not client.is_connected:
+            raise RuntimeError("bottle is not connected")
+
+        uuid = CHAR_SETTINGS if firmware.is_steel else CHAR_GLOW_COLOUR
+        build = protocol.colour_settings if firmware.is_steel else protocol.glow_colour_bytes
+        current = await self._read_bounded(client, uuid, "reading the current colour")
+        payload = build(current, colour)  # raises if the length is wrong
+        await self._write(uuid, payload)
+        readback = await self._read_bounded(client, uuid, "reading the colour back")
+        if readback != payload:
+            raise RuntimeError(
+                f"the bottle did not keep the {colour} colour: wrote "
+                f"{payload.hex()}, read back {readback.hex()}"
+            )
+        name = protocol.colour_name(readback)
+        _LOGGER.info("glow colour set to %s", name or colour)
+        return name or colour
+
+    async def async_read_colour(self) -> Optional[str]:
+        """Which named colour the bottle is holding, if we can tell."""
+        firmware = self._firmware
+        client = self._client
+        if firmware is None or client is None or not client.is_connected:
+            return None
+        if not firmware.can_set_colour:
+            return None
+        uuid = CHAR_SETTINGS if firmware.is_steel else CHAR_GLOW_COLOUR
+        if not self._has_char(client, uuid):
+            return None
+        try:
+            return protocol.colour_name(
+                await self._read_bounded(client, uuid, "reading the glow colour")
+            )
+        except Exception as err:  # noqa: BLE001 — a refused read is not a fault
+            _LOGGER.debug("glow colour unreadable: %s", err)
+            return None
+
+    async def async_write_reminders(
+        self, glow: protocol.GlowSettings, total_ml: float, now_s: int
+    ) -> None:
+        """Send today's total, the goal, the clock and the twelve rows."""
+        await self._write_sequence(
+            protocol.reminder_writes(glow, self._firmware, self.size_ml, total_ml, now_s)
+        )
+        _LOGGER.info(
+            "reminders written: goal %d mL, every %d min, %02d:00-%02d:00",
+            glow.goal_ml, glow.frequency_min,
+            glow.wake_s // 3600, glow.sleep_s // 3600,
+        )
+
+    async def async_write_day_total(self, total_ml: float) -> None:
+        """Tell the bottle how much has been drunk today — one write.
+
+        The reminder schedule glows when the day's total is behind pace, so the
+        total has to be kept current or the pace rows are measured against a
+        stale figure. Sent after each counted sip, which is cheaper than
+        resending the whole schedule.
+        """
+        await self._write_sequence(
+            [(protocol.TARGET_COMMANDS, protocol.day_total_command(total_ml, self._firmware))]
+        )
+
+    async def async_clear_schedule(self) -> None:
+        """Blank all twelve rows and turn both glows off."""
+        await self._write_sequence(protocol.clear_schedule_writes())
+        _LOGGER.info("cleared the glow schedule on the bottle")
 
     # ------------------------------------------------------------ GATT helpers
+
+    @staticmethod
+    async def _read_bounded(client: BleakClient, uuid: str, doing: str) -> bytes:
+        """Every read from the bottle, with a deadline on it.
+
+        Bleak puts no timeout on a characteristic read, so a bottle that holds
+        the link open while answering nothing leaves the read pending for ever —
+        and with it whatever is waiting on it. On the connect path that is the
+        session itself: the keepalive and the stale-session watchdog only start
+        once these reads are done, so a wedged read would stop the very recovery
+        that is meant to rebuild the connection.
+        """
+        try:
+            return bytes(
+                await asyncio.wait_for(client.read_gatt_char(uuid), GATT_READ_TIMEOUT_S)
+            )
+        except asyncio.TimeoutError as err:
+            raise RuntimeError(
+                f"the bottle stopped answering while {doing} "
+                f"(waited {GATT_READ_TIMEOUT_S:.0f}s)"
+            ) from err
 
     @staticmethod
     def _has_char(client: BleakClient, uuid: str) -> bool:
@@ -426,7 +627,7 @@ class BottleClient:
             if not self._has_char(client, uuid):
                 continue
             try:
-                raw = await client.read_gatt_char(uuid)
+                raw = await self._read_bounded(client, uuid, f"reading its {key}")
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("device info %s unreadable: %s", key, err)
                 continue
@@ -434,6 +635,11 @@ class BottleClient:
             if value:
                 info[key] = value
         self._device_info_read = True
+        if "sw_version" in info:
+            try:
+                self._firmware = protocol.Firmware.parse(info["sw_version"])
+            except ValueError as err:
+                _LOGGER.warning("could not read the firmware version: %s", err)
         if not info:
             return
         _LOGGER.info("bottle reports %s", info)
@@ -443,9 +649,31 @@ class BottleClient:
             _LOGGER.warning("device info handler error: %s", err)
 
     async def _drain(self, client: BleakClient) -> None:
+        """Ask the bottle for its stored sips.
+
+        One byte, chosen by firmware family: 0x57 from major 30 up (and 7.24+),
+        0x55 on the older families and on Telink. DRAIN_BYTE is the fallback
+        when the firmware version could not be read.
+        """
         if not self._data_char:
             return
-        await client.write_gatt_char(self._data_char, DRAIN_BYTE, response=True)
+        payload = protocol.history_command(self._firmware) if self._firmware else DRAIN_BYTE
+        if self._data_char in NEVER_WRITE:
+            raise ValueError(f"refusing to write to {self._data_char}: it is in NEVER_WRITE")
+        await client.write_gatt_char(self._data_char, payload, response=True)
+
+    async def _acknowledge(self) -> None:
+        """Tell the bottle the record just delivered is safely stored.
+
+        Telink bottles and the pre-30 firmwares hold the record at the head of
+        their queue until this byte arrives; without it they re-send the same
+        sip forever and never hand over the ones behind it. Families that do
+        not wait for it are not sent it.
+        """
+        firmware = self._firmware
+        if not self._data_char or firmware is None or not firmware.acknowledges_each_sip:
+            return
+        await self._write(self._data_char, protocol.acknowledge_command())
 
     # ------------------------------------------------------------- notify hooks
 
@@ -457,32 +685,23 @@ class BottleClient:
 
     async def _on_data_notify(self, _char, data: bytearray) -> None:
         self._last_rx = time.monotonic()
-        # HydroSync sip-record frame: 20 bytes. This layout is derived from the
-        # 13 frames logged on a real bottle between 2026-09-01 and 2026-09-03,
-        # not from vendor documentation:
+        # The sip frame is 16 bytes little-endian ("<BxHiHHHH"), with 4 bytes of
+        # padding on firmware 90.11. parse_packet in protocol.py is the authority
+        # on the layout; docs/PROTOCOL.md explains it in prose.
         #
-        #   [0]     N pending records remaining (0 = empty queue)
-        #   [1]     sip volume as percent of bottle capacity
-        #   [2:4]   running total, little-endian u16 — a cumulative SUM OF THE
-        #           PERCENT FIELD, not mL. Resets daily, around midnight.
-        #   [4]     unknown; observed values 1, 4 and 8
-        #   [5:8]   always 00 00 00
-        #   [8:12]  the constant 75 87 2a 8b, identical in every frame
-        #   [12:14] bottle raw weight BEFORE the sip, little-endian u16
-        #   [14:16] bottle raw weight AFTER the sip, little-endian u16
-        #   [16:20] always zero
+        # Three fields this integration used to read wrongly, and what they are:
         #
-        # Evidence for [2:4]: consecutive deltas equal the pct field exactly,
-        # eight frames running. Evidence for the weight pair: every frame's
-        # "before" equals the previous frame's "after", and the raw delta per
-        # percent is 9.5-10.5 across all twelve good frames.
-        #
-        # There is NO per-sip timestamp anywhere in the frame. The code used to
-        # read [5:9] big-endian as "seconds ago", which always yielded 117 (the
-        # 0x75 that starts the constant at [8]), so every sip was silently
-        # backdated by a fixed 1 min 57 s — the "last sip time trails by about
-        # two minutes" that users kept reporting. Frames arrive immediately
-        # after our own 0x57 drain, so arrival time is the best estimate we have.
+        #   [4:8]   i32 SECONDS SINCE THE SIP — not "unknown". The old code read
+        #           [5:9] big-endian, which always came out as 117 (the 0x75 at
+        #           [8]), so every sip was backdated by a fixed 1 min 57 s. That
+        #           is the "last sip trails by about two minutes" users reported.
+        #   [8:12]  the bottle's own calibrated EMPTY and FULL sensor marks, two
+        #           u16s — not "the constant 75 87 2a 8b". They are constant per
+        #           calibration, which is why they looked like a constant.
+        #   [1]     a whole percent of the bottle on some firmwares, and unused
+        #           on others. The amount now comes from the levels and the
+        #           marks, which is ~9x finer than a whole percent and is what
+        #           made the 2026-09-03 phantom 621 mL frame self-reject.
         if not self._connected or self._stop.is_set():
             return
         if not data:
@@ -493,56 +712,95 @@ class BottleClient:
         # An empty-queue announcement: nothing to parse, no need to re-drain.
         if remaining == 0:
             _LOGGER.debug("sip frame: queue empty")
-            self._last_frame_hex = None
+            self._last_frame_id = None
             self._frame_repeat = 0
             return
 
-        # Track identical consecutive frames so a record the firmware never
-        # pops can't trap us in an unbounded re-drain (write) loop.
-        frame_hex = data.hex()
-        if frame_hex == self._last_frame_hex:
+        packet = protocol.parse_packet(data)
+
+        # Track repeats so a record the firmware never pops can't trap us in an
+        # unbounded re-drain (write) loop. The identity is the frame's own
+        # (marks, levels) key, not its raw bytes: a re-sent record carries a
+        # larger "seconds ago" each time, so comparing hex would never match.
+        #
+        # Only when that key actually distinguishes one record from another. A
+        # firmware that fills in no marks and no levels sends (0, 0, 0, 0) on
+        # every record, and keying on that would read five different sips as
+        # one record repeating and stop draining the queue for good. Those
+        # frames fall back to the raw bytes, which is the pre-v0.4.0 behaviour.
+        if protocol.marks_usable(packet) and packet.start:
+            identity = str(packet.raw_key)
+        else:
+            identity = data.hex()
+        if identity == self._last_frame_id:
             self._frame_repeat += 1
         else:
             self._frame_repeat = 0
-        self._last_frame_hex = frame_hex
+        self._last_frame_id = identity
 
-        # Re-drain immediately so the bottle pushes the next record. Some
+        # Acknowledge, then re-drain, so the bottle pushes the next record. Some
         # firmwares first send a short "N pending" frame and only emit the real
-        # record after the next 0x57. Skip the ack once the same frame has
-        # repeated too many times — the bottle isn't advancing its queue.
+        # record after the next history byte. Stop once the same record has come
+        # back too many times — the bottle isn't advancing its queue.
         if self._frame_repeat >= MAX_IDENTICAL_SIP_FRAMES:
             _LOGGER.warning(
-                "sip frame repeated %d×; pausing re-drain to avoid a write loop: %s",
+                "the bottle has sent the same record %d×; pausing re-drain to "
+                "avoid a write loop: %s",
                 self._frame_repeat + 1,
-                frame_hex,
+                data.hex(),
             )
         elif self._client and self._client.is_connected:
             try:
+                # Only a frame that actually carried a record is acknowledged.
+                # The short "N pending" announcement delivers nothing, and
+                # acking it would tell a bottle that waits for the byte to drop
+                # a record it has not handed over yet — a sip lost for good.
+                if packet.complete:
+                    await self._acknowledge()
                 await self._drain(self._client)
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("inline drain failed: %s", err)
 
-        if len(data) < 9:
+        if not packet.complete:
             _LOGGER.debug("sip frame too short (%d): %s", len(data), data.hex())
             return
 
         pct = data[1]
-        total_pct = int.from_bytes(data[2:4], "little")
-        # The weight pair only exists on full-length frames. Anything shorter
-        # simply skips the cross-check below rather than being rejected.
-        if len(data) >= 16:
-            weight_before = int.from_bytes(data[12:14], "little")
-            weight_after = int.from_bytes(data[14:16], "little")
+        total_pct = packet.unused
+        # The amount comes from the bottle's own sensor levels measured against
+        # its own empty/full marks, which is ~9x finer than a whole percent.
+        # A frame that carries no usable marks falls back to the percent byte,
+        # so a firmware family that sends none still records its sips at the
+        # old coarse resolution rather than silently recording nothing.
+        if protocol.marks_usable(packet):
+            volume_ml = protocol.amount_ml(packet, self.size_ml)
+            measured = "levels"
         else:
-            weight_before = weight_after = 0
+            volume_ml = pct / 100 * self.size_ml
+            measured = "percent byte"
+        # The bottle has no clock, so it reports how long ago the sip happened.
+        # Negative or absurd values are treated as "just now": a sip is handed
+        # over once, so stamping it with the wrong time still keeps the water,
+        # while dropping it would lose it for good. The log says when that
+        # happened, because such a sip lands in today's total.
+        seconds_ago = packet.seconds_ago
+        if not 0 <= seconds_ago < _MAX_SECONDS_AGO:
+            _LOGGER.warning(
+                "sip frame says it happened %ds ago, which cannot be right; "
+                "counting it as just now. raw=%s",
+                seconds_ago, data.hex(),
+            )
+            seconds_ago = 0
+        ts = time.time() - seconds_ago
 
-        ts = time.time()
-        volume_ml = round(self.size_ml * pct / 100)
-
-        if volume_ml <= 0 or pct == 0:
+        if volume_ml <= 0:
+            # Either an empty-queue record, or the level rose, which is a refill
+            # rather than a drink. Both are nothing to count.
             _LOGGER.debug(
-                "skipping zero-volume sip frame (pct=%d, total_pct=%d)",
-                pct, total_pct,
+                "skipping sip frame with no drink in it (%.2fml, levels %d->%d, "
+                "marks %d/%d): %s",
+                volume_ml, packet.start, packet.stop, packet.low, packet.high,
+                data.hex(),
             )
             return
 
@@ -550,14 +808,13 @@ class BottleClient:
         # the corpus keeps growing and any future decode question can be settled
         # from real traffic rather than guesswork.
         _LOGGER.info(
-            "sip: %dml (pct=%d, total_pct=%d, remaining=%d, weight %d->%d) raw=%s",
-            volume_ml, pct, total_pct, remaining,
-            weight_before, weight_after, data.hex(),
+            "sip: %.1fml (from the %s) %ds ago (levels %d->%d of marks %d/%d, "
+            "pct byte=%d, total_pct=%d, remaining=%d) raw=%s",
+            volume_ml, measured, seconds_ago, packet.start, packet.stop,
+            packet.low, packet.high, pct, total_pct, remaining, data.hex(),
         )
 
-        rejected = not self._sip_frame_is_plausible(
-            data, pct, total_pct, volume_ml, weight_before, weight_after
-        )
+        rejected = not self._sip_frame_is_plausible(data, packet, pct, total_pct, volume_ml)
 
         # An implausible frame is still handed over, flagged. It contributes to
         # no total, but it has to reach the dedup window so the same record isn't
@@ -565,11 +822,13 @@ class BottleClient:
         try:
             await self._on_sip(
                 float(ts),
-                int(volume_ml),
+                float(volume_ml),
                 int(total_pct),
                 rejected,
-                int(weight_before),
-                int(weight_after),
+                int(packet.start),
+                int(packet.stop),
+                int(packet.low),
+                int(packet.high),
             )
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("sip handler error: %s", err)
@@ -577,11 +836,10 @@ class BottleClient:
     def _sip_frame_is_plausible(
         self,
         data: bytearray,
+        packet: protocol.Packet,
         pct: int,
         total_pct: int,
-        volume_ml: int,
-        weight_before: int,
-        weight_after: int,
+        volume_ml: float,
     ) -> bool:
         """Return False for a frame that cannot describe a real drink.
 
@@ -590,12 +848,15 @@ class BottleClient:
         The frame has already been acked by the inline re-drain above, so the
         bottle's queue advances either way.
         """
-        # 1. Implausible percent. A single sip does not empty a full bottle.
-        if pct >= MAX_SIP_PCT:
+        # 1. Implausible size. A single sip does not empty a full bottle. This
+        # is measured on the decoded amount rather than on byte 1, which some
+        # firmwares do not populate at all.
+        share_pct = volume_ml / self.size_ml * 100
+        if share_pct >= MAX_SIP_PCT:
             _LOGGER.warning(
-                "rejecting sip frame: pct=%d claims %dml, at or above the %d%% "
-                "ceiling for one sip. raw=%s",
-                pct, volume_ml, MAX_SIP_PCT, data.hex(),
+                "rejecting sip frame: %.0fml is %.0f%% of the bottle, at or "
+                "above the %d%% ceiling for one sip. raw=%s",
+                volume_ml, share_pct, MAX_SIP_PCT, data.hex(),
             )
             return False
 
@@ -617,20 +878,22 @@ class BottleClient:
             )
             return False
 
-        # 3. Cross-check the claimed volume against the bottle's own weight
-        # readings carried in this same frame. Fails open — an unusable pair is
-        # skipped, never treated as a reason to reject — because these bytes are
-        # undocumented and other firmwares may not populate them.
-        weight_delta = weight_before - weight_after
-        if weight_before > 0 and weight_after > 0 and weight_delta > 0:
-            supported_ml = weight_delta / RAW_UNITS_PER_ML
-            if volume_ml > SIP_WEIGHT_CHECK_HEADROOM * supported_ml:
-                _LOGGER.warning(
-                    "rejecting sip frame: claims %dml but the frame's own "
-                    "weight only dropped %d raw units (~%dml). raw=%s",
-                    volume_ml, weight_delta, round(supported_ml), data.hex(),
-                )
-                return False
+        # 3. The frame's own levels must sit near its own calibrated marks. A
+        # level a little below the empty mark is normal — the bottle drifts, and
+        # genuine logged frames do it by ~3% — so the allowance is MARK_MARGIN.
+        # A level wildly outside the marks is a corrupt byte, not water.
+        if protocol.marks_usable(packet):
+            span = packet.high - packet.low
+            slack = span * protocol.MARK_MARGIN
+            low, high = packet.low - slack, packet.high + slack
+            for label, level in (("start", packet.start), ("stop", packet.stop)):
+                if not low <= level <= high:
+                    _LOGGER.warning(
+                        "rejecting sip frame: %s level %d is outside the "
+                        "bottle's own marks %d-%d. raw=%s",
+                        label, level, packet.low, packet.high, data.hex(),
+                    )
+                    return False
 
         return True
 
@@ -658,14 +921,16 @@ class BottleClient:
         self._last_rx = time.monotonic()
         if not self._connected or self._stop.is_set():
             return
-        if len(data) < 2:
-            return
         # The full 16-bit big-endian value is the weight; it rises as the bottle
         # fills. There is no reliable orientation flag, so a trustworthy "upright
         # & settled" reading is identified purely by stability: N consecutive
         # samples within tolerance. Frames emitted while the bottle is moved jump
-        # around and never form a streak, so they are filtered out here.
-        raw = (data[0] << 8) | data[1]
+        # around and never form a streak, so they are filtered out here. The
+        # decode itself lives in protocol.py, which is where every other field
+        # the bottle sends is decoded and tested.
+        raw = protocol.weight_reading(data)
+        if raw is None:
+            return
         _LOGGER.debug("weight frame raw=%s (u16=%d)", data.hex(), raw)
 
         if (

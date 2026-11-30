@@ -19,6 +19,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
+from . import protocol
 from .const import (
     RAW_UNITS_PER_ML,
     REFILL_DEDUP_WINDOW_S,
@@ -29,6 +30,7 @@ from .const import (
     SCALE_SAMPLE_MIN,
     SCALE_SUM_DECAY,
     SIP_DEDUP_TIMESTAMP_TOLERANCE_S,
+    SIP_DEDUP_VOLUME_TOLERANCE_ML,
     SIP_DEDUP_WINDOW,
     SIP_FILL_SLACK_FRACTION,
     STORAGE_KEY_PREFIX,
@@ -38,17 +40,44 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+class BottleStore(Store):
+    """The bottle's own store, with a migration that keeps everything.
+
+    Version 2 adds the bottle's calibrated marks and the one-time
+    schedule-cleared flag. Nothing from version 1 is dropped or rewritten —
+    existing totals and history are left exactly as they are, and the new
+    fields simply start unset. Without this method HA's Store refuses to load
+    a version-1 file at all.
+    """
+
+    async def _async_migrate_func(
+        self, old_major_version: int, old_minor_version: int, old_data: dict[str, Any]
+    ) -> dict[str, Any]:
+        _LOGGER.info(
+            "migrating bottle storage from version %s.%s to %s",
+            old_major_version, old_minor_version, STORAGE_VERSION,
+        )
+        return old_data
+
+
 @dataclass
 class Sip:
     """A single sip event."""
 
     timestamp: float  # unix seconds
-    volume_ml: int
+    # Fractional since v0.4.0: the amount comes from the bottle's own sensor
+    # levels rather than from a whole-percent byte.
+    volume_ml: float
     # A sip that failed a plausibility check. It is still kept in the dedup
     # window — and persisted there — so that when the bottle re-sends the same
     # record we recognise it instead of counting it as new. It contributes
     # nothing to any total and never becomes `last_sip`.
     rejected: bool = False
+    # The frame's own identity: (empty mark, full mark, level before, level
+    # after). A replayed record carries exactly these four again, so it is the
+    # dependable duplicate check — the timestamp window below is the fallback
+    # for frames that carry no usable levels. None when the frame had none.
+    raw_key: Optional[tuple[int, int, int, int]] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -69,13 +98,13 @@ class BottleState:
         bottle_size_ml: int,
     ) -> None:
         self._hass = hass
-        self._store: Store = Store(
+        self._store: Store = BottleStore(
             hass, STORAGE_VERSION, f"{STORAGE_KEY_PREFIX}_{entry_id}"
         )
 
         self.bottle_size_ml = bottle_size_ml
         self.current_fill_ml: int = bottle_size_ml
-        self.lifetime_total_ml: int = 0
+        self.lifetime_total_ml: float = 0.0
         self.last_refill_ts: Optional[float] = None
         self.last_seen: Optional[float] = None
 
@@ -85,9 +114,17 @@ class BottleState:
 
         # Daily total with day rollover.
         self._today_date: str = ""
-        self._total_today_ml: int = 0
+        self._total_today_ml: float = 0.0
         self._sips_today: int = 0
         self._refills_today: int = 0
+
+        # The bottle's OWN calibrated empty and full sensor marks, as sent with
+        # every sip frame. When these are known they beat anything we can learn:
+        # they are what the bottle measures its own levels against. Learned
+        # anchors below stay as the fallback for bottles that never send a
+        # usable pair.
+        self.mark_empty_raw: Optional[int] = None
+        self.mark_full_raw: Optional[int] = None
 
         # Weight calibration (16-bit raw values). "full" is the bootstrap/refill
         # anchor; "empty" is the learned tare (lightest settled reading), which
@@ -96,13 +133,24 @@ class BottleState:
         self.weight_empty_raw: Optional[int] = None
         self.weight_raw: Optional[int] = None  # most recent stable u16 reading
 
+        # Set once the schedule HydroSync's handshake left on the bottle has
+        # been wiped. Persisted, so it happens once per bottle and never again.
+        self.schedule_cleared: bool = False
+
+        # Set when drink reminders were switched off but the schedule could not
+        # be taken off the bottle at the time — out of range, or the write was
+        # refused. Persisted, so the wipe still happens on the next connection
+        # instead of leaving the bottle glowing to a schedule nothing is
+        # maintaining. Cleared as soon as the wipe lands.
+        self.schedule_clear_pending: bool = False
+
         # Per-bottle raw-units-per-mL, learned from sip frames (issue #11).
         # Pooled as decaying sums of (raw weight drop, mL); see raw_per_ml.
         self._scale_raw_sum: float = 0.0
         self._scale_ml_sum: float = 0.0
-        # The "after" weight of the last counted sip frame. The next frame's
-        # "before" should equal it; a jump up means a refill in between.
-        self._last_frame_weight_after: Optional[int] = None
+        # The "stop" level of the last counted sip frame. The next frame's
+        # "start" should equal it; a jump up means a refill in between.
+        self._last_frame_level_stop: Optional[int] = None
         self._last_refill_source: Optional[str] = None
 
     # ----------------------------------------------------------- persistence
@@ -110,17 +158,23 @@ class BottleState:
     async def async_load(self) -> None:
         data = await self._store.async_load() or {}
         self.current_fill_ml = int(data.get("current_fill_ml", self.bottle_size_ml))
-        self.lifetime_total_ml = int(data.get("lifetime_total_ml") or 0)
+        self.lifetime_total_ml = float(data.get("lifetime_total_ml") or 0)
         self.last_refill_ts = data.get("last_refill_ts")
         self._today_date = str(data.get("today_date") or "")
-        self._total_today_ml = int(data.get("total_today_ml") or 0)
+        self._total_today_ml = float(data.get("total_today_ml") or 0)
         self._sips_today = int(data.get("sips_today") or 0)
         self._refills_today = int(data.get("refills_today") or 0)
+        self.mark_empty_raw = data.get("mark_empty_raw")
+        self.mark_full_raw = data.get("mark_full_raw")
+        self.schedule_cleared = bool(data.get("schedule_cleared", False))
+        self.schedule_clear_pending = bool(data.get("schedule_clear_pending", False))
         self.weight_full_raw = data.get("weight_full_raw")
         self.weight_empty_raw = data.get("weight_empty_raw")
         self._scale_raw_sum = float(data.get("scale_raw_sum") or 0.0)
         self._scale_ml_sum = float(data.get("scale_ml_sum") or 0.0)
-        self._last_frame_weight_after = data.get("last_frame_weight_after")
+        # The stored key keeps its original name so an existing bottle's saved
+        # state is read back unchanged; only the attribute was renamed.
+        self._last_frame_level_stop = data.get("last_frame_weight_after")
         self._last_refill_source = data.get("last_refill_source")
 
         # Restore the recent-sip dedup window. Without this, a HA restart
@@ -129,11 +183,13 @@ class BottleState:
         # lifetime/today totals.
         for raw in data.get("recent_sips") or []:
             try:
+                key = raw.get("raw_key")
                 self.sips.append(
                     Sip(
                         timestamp=float(raw["timestamp"]),
-                        volume_ml=int(raw["volume_ml"]),
+                        volume_ml=float(raw["volume_ml"]),
                         rejected=bool(raw.get("rejected", False)),
+                        raw_key=tuple(int(v) for v in key) if key else None,
                     )
                 )
             except (KeyError, TypeError, ValueError):
@@ -155,11 +211,15 @@ class BottleState:
                 "total_today_ml": self._total_today_ml,
                 "sips_today": self._sips_today,
                 "refills_today": self._refills_today,
+                "mark_empty_raw": self.mark_empty_raw,
+                "mark_full_raw": self.mark_full_raw,
+                "schedule_cleared": self.schedule_cleared,
+                "schedule_clear_pending": self.schedule_clear_pending,
                 "weight_full_raw": self.weight_full_raw,
                 "weight_empty_raw": self.weight_empty_raw,
                 "scale_raw_sum": self._scale_raw_sum,
                 "scale_ml_sum": self._scale_ml_sum,
-                "last_frame_weight_after": self._last_frame_weight_after,
+                "last_frame_weight_after": self._last_frame_level_stop,
                 "last_refill_source": self._last_refill_source,
                 # Persist the dedup window so replays after a restart are
                 # recognised as duplicates rather than re-counted.
@@ -168,6 +228,7 @@ class BottleState:
                         "timestamp": s.timestamp,
                         "volume_ml": s.volume_ml,
                         "rejected": s.rejected,
+                        "raw_key": list(s.raw_key) if s.raw_key else None,
                     }
                     for s in list(self.sips)[-SIP_DEDUP_WINDOW:]
                 ],
@@ -214,13 +275,13 @@ class BottleState:
             # A sip frame already showed this refill, then the slower cap-close
             # check settled on it too. Take its anchor, but don't count it or
             # reset fill twice: a sip may have been drunk in between. (The other
-            # order is handled by _last_frame_weight_after; consecutive sip-frame
+            # order is handled by _last_frame_level_stop; consecutive sip-frame
             # refills are always distinct, e.g. several replayed after a trip.)
             if weight_full_raw is not None:
                 self.weight_full_raw = max(
                     weight_full_raw, self.weight_full_raw or weight_full_raw
                 )
-                self._last_frame_weight_after = weight_full_raw
+                self._last_frame_level_stop = weight_full_raw
             _LOGGER.debug(
                 "refill (%s) already counted %.0fs ago",
                 source, now - self.last_refill_ts,
@@ -237,9 +298,9 @@ class BottleState:
             self._refills_today += 1
         if weight_full_raw is not None:
             self.weight_full_raw = weight_full_raw
-            # The next sip frame's "before" will be this refilled weight, which
+            # The next sip frame's "start" will be this refilled level, which
             # must not be mistaken for a second, unobserved refill.
-            self._last_frame_weight_after = weight_full_raw
+            self._last_frame_level_stop = weight_full_raw
         _LOGGER.info(
             "REFILL (%s): fill=%dml anchor=%s refills_today=%d",
             source,
@@ -248,18 +309,63 @@ class BottleState:
             self._refills_today,
         )
 
+    @property
+    def marks_known(self) -> bool:
+        """Whether the bottle has told us its own empty and full marks."""
+        return (
+            self.mark_empty_raw is not None
+            and self.mark_full_raw is not None
+            and self.mark_full_raw > self.mark_empty_raw
+        )
+
+    def note_marks(self, mark_empty: int, mark_full: int) -> bool:
+        """Record the calibrated marks a sip frame carried. True if they moved."""
+        if not mark_full > mark_empty >= 0:
+            return False
+        if (mark_empty, mark_full) == (self.mark_empty_raw, self.mark_full_raw):
+            return False
+        _LOGGER.info(
+            "bottle reports its own calibration marks: empty=%d full=%d "
+            "(%.3f raw units per mL)",
+            mark_empty, mark_full, (mark_full - mark_empty) / self.bottle_size_ml,
+        )
+        self.mark_empty_raw = mark_empty
+        self.mark_full_raw = mark_full
+        return True
+
     def update_fill_from_weight(self, raw: int) -> bool:
         """Recompute current fill from a stable upright 16-bit weight reading.
 
-        Fill is measured up from the bottle's empty weight (tare), not down from
-        the "full" anchor: the tare is stable per bottle, whereas "full" varies
-        with how full it was actually filled, so anchoring on it leaves phantom
-        volume at empty. The tare is learned as the lightest settled reading
-        seen; until a real drain has been observed we fall back to estimating
+        The bottle's own calibrated marks are used when it has sent them: they
+        are the scale its own sensor is measured against, so fill needs no
+        learning at all. A reading further than MARK_MARGIN outside those marks
+        is not believed (bottle on its charger, tilted, or mid-pour) and is
+        ignored rather than clamped.
+
+        Without marks this falls back to the learned anchors: fill is measured
+        up from the bottle's empty weight (tare), not down from the "full"
+        anchor, because the tare is stable per bottle whereas "full" varies with
+        how full it was actually filled. The tare is learned as the lightest
+        settled reading seen; until a real drain has been observed we estimate
         down from the full anchor so a freshly-set-up (full) bottle still reads
         sensibly. Returns True if current_fill_ml changed.
         """
         self.weight_raw = raw
+
+        if self.marks_known:
+            share = protocol.marked_share(raw, self.mark_empty_raw, self.mark_full_raw)
+            if share is None:
+                _LOGGER.debug(
+                    "ignoring weight %d: outside the bottle's marks %d-%d",
+                    raw, self.mark_empty_raw, self.mark_full_raw,
+                )
+                return False
+            new_fill = max(0, min(self.bottle_size_ml, round(share * self.bottle_size_ml)))
+            if new_fill != self.current_fill_ml:
+                self.current_fill_ml = new_fill
+                return True
+            return False
+
         if self.weight_full_raw is None:
             # Bootstrap: the first settled reading establishes the full-weight
             # anchor (bottle assumed full at calibration). A real refill
@@ -303,44 +409,48 @@ class BottleState:
     def raw_per_ml(self) -> float:
         """Raw weight units per mL for this bottle.
 
-        Learned from sip frames once enough volume has been observed; until
-        then the RAW_UNITS_PER_ML default. The default was measured on a 32oz
-        bottle and is ~20% off on the 21oz PRO, which is why it is learned.
+        Taken straight from the bottle's own marks when it has sent them: the
+        span between empty and full is the bottle's capacity, by definition.
+        Otherwise learned from sip frames once enough volume has been observed,
+        and otherwise the RAW_UNITS_PER_ML default — which was measured on a
+        32oz bottle and is ~20% off on the 21oz PRO, which is why it is learned.
         """
+        if self.marks_known and self.bottle_size_ml > 0:
+            return (self.mark_full_raw - self.mark_empty_raw) / self.bottle_size_ml
         if self._scale_ml_sum >= SCALE_MIN_ML_OBSERVED and self._scale_raw_sum > 0:
             return self._scale_raw_sum / self._scale_ml_sum
         return RAW_UNITS_PER_ML
 
-    def _learn_scale(self, volume_ml: int, weight_drop: int) -> None:
-        sample = weight_drop / volume_ml
+    def _learn_scale(self, volume_ml: float, level_drop: int) -> None:
+        sample = level_drop / volume_ml
         if not SCALE_SAMPLE_MIN <= sample <= SCALE_SAMPLE_MAX:
             _LOGGER.debug(
                 "ignoring scale sample %.2f raw/mL (%d raw for %dml)",
-                sample, weight_drop, volume_ml,
+                sample, level_drop, volume_ml,
             )
             return
-        self._scale_raw_sum = self._scale_raw_sum * SCALE_SUM_DECAY + weight_drop
+        self._scale_raw_sum = self._scale_raw_sum * SCALE_SUM_DECAY + level_drop
         self._scale_ml_sum = self._scale_ml_sum * SCALE_SUM_DECAY + volume_ml
 
-    def _frame_weights_usable(
-        self, sip: Sip, weight_before: int, weight_after: int
+    def _frame_levels_usable(
+        self, sip: Sip, level_start: int, level_stop: int
     ) -> bool:
-        """Validate undocumented weight bytes without changing bottle state.
+        """Validate a frame's sensor levels without changing bottle state.
 
         An unusable pair must fail open for sip accounting, just as it does in
         the BLE parser, but must not calibrate fill or create a refill.
         """
-        if sip.volume_ml <= 0 or not 0 < weight_after < weight_before <= 65535:
+        if sip.volume_ml <= 0 or not 0 < level_stop < level_start <= 65535:
             return False
-        sample = (weight_before - weight_after) / sip.volume_ml
+        sample = (level_start - level_stop) / sip.volume_ml
         if not SCALE_SAMPLE_MIN <= sample <= SCALE_SAMPLE_MAX:
             return False
-        last_after = self._last_frame_weight_after
+        last_stop = self._last_frame_level_stop
         max_gain = REFILL_MAX_BOTTLES * self.raw_per_ml * self.bottle_size_ml
-        if last_after is not None and weight_before - last_after > max_gain:
+        if last_stop is not None and level_start - last_stop > max_gain:
             _LOGGER.warning(
-                "ignoring implausible weight jump %d -> %d between sip frames",
-                last_after, weight_before,
+                "ignoring implausible level jump %d -> %d between sip frames",
+                last_stop, level_start,
             )
             return False
         return True
@@ -349,8 +459,10 @@ class BottleState:
         self,
         sip: Sip,
         rejected: bool = False,
-        weight_before: int = 0,
-        weight_after: int = 0,
+        level_start: int = 0,
+        level_stop: int = 0,
+        mark_empty: int = 0,
+        mark_full: int = 0,
     ) -> bool:
         """Append a sip if it isn't a duplicate. Returns True if it was counted.
 
@@ -359,23 +471,50 @@ class BottleState:
         persist whenever `sip.rejected` ends up True even though this returns
         False — see the note on the rejection branch below.
 
-        `weight_before`/`weight_after` are the raw weights the frame itself
-        carries, or 0 when it has none (short frames, some firmwares).
+        `level_start`/`level_stop` are the bottle's sensor levels either side of
+        the drink, and `mark_empty`/`mark_full` its own calibrated marks — the
+        same four fields `protocol.Packet` names. All four are 0 when the frame
+        has none (short frames, some firmwares).
         """
-        # Dedup against last N sips: same volume within ±2 s timestamp.
-        for existing in list(self.sips)[-SIP_DEDUP_WINDOW:]:
+        # The marks are the bottle's own scale, so record them before anything
+        # else uses raw_per_ml — even if this sip turns out to be a duplicate.
+        if mark_full or mark_empty:
+            self.note_marks(mark_empty, mark_full)
+
+        # The frame's own identity, when it carried one. Two records with the
+        # same marks and the same levels either side are the same record.
+        if sip.raw_key is None and mark_full > mark_empty >= 0 and level_start:
+            sip.raw_key = (mark_empty, mark_full, level_start, level_stop)
+
+        # Dedup, in order of how much the check can be trusted:
+        #
+        # 1. The frame's own identity. A record the bottle has not managed to
+        #    pop off its queue comes back byte-for-byte except for how long ago
+        #    it says the sip was — so the timestamp check below can miss it
+        #    once that figure has drifted past the tolerance, but this cannot.
+        # 2. Same volume at about the same moment, for frames carrying no
+        #    usable levels (short frames, and firmwares that send none).
+        window = list(self.sips)[-SIP_DEDUP_WINDOW:]
+        if sip.raw_key is not None:
+            for existing in window:
+                if existing.raw_key == sip.raw_key:
+                    _LOGGER.debug(
+                        "skipping a record the bottle has sent before: %s", sip.raw_key
+                    )
+                    return False
+        for existing in window:
             if (
                 abs(existing.timestamp - sip.timestamp)
                 < SIP_DEDUP_TIMESTAMP_TOLERANCE_S
-                and existing.volume_ml == sip.volume_ml
+                and abs(existing.volume_ml - sip.volume_ml) < SIP_DEDUP_VOLUME_TOLERANCE_ML
             ):
                 return False
 
-        has_weights = self._frame_weights_usable(sip, weight_before, weight_after)
+        has_levels = self._frame_levels_usable(sip, level_start, level_stop)
         frame_refill = (
-            has_weights
-            and self._last_frame_weight_after is not None
-            and weight_before - self._last_frame_weight_after >= REFILL_MIN_DELTA_RAW
+            has_levels
+            and self._last_frame_level_stop is not None
+            and level_start - self._last_frame_level_stop >= REFILL_MIN_DELTA_RAW
         )
         # A plausible refill can make room for a genuine post-refill sip, but
         # no refill/scale mutation is committed until all sip guards pass.
@@ -392,11 +531,12 @@ class BottleState:
         # of the set — the frame-level checks in ble.py are what actually catch a
         # corrupt frame — so widen the slack rather than tighten it if field
         # reports show real sips being dropped.
-        if not rejected and self.weight_full_raw is not None:
+        anchored = self.weight_full_raw is not None or self.marks_known
+        if not rejected and anchored:
             slack_ml = self.bottle_size_ml * SIP_FILL_SLACK_FRACTION
             if sip.volume_ml > fill_before + slack_ml:
                 _LOGGER.warning(
-                    "rejecting %dml sip: bottle only held %dml (+%dml slack)",
+                    "rejecting %.0fml sip: bottle only held %dml (+%dml slack)",
                     sip.volume_ml,
                     self.current_fill_ml,
                     round(slack_ml),
@@ -415,9 +555,12 @@ class BottleState:
             return False
 
         if frame_refill:
-            self.refill("sip_frame", weight_before)
-        if has_weights:
-            self._learn_scale(sip.volume_ml, weight_before - weight_after)
+            self.refill("sip_frame", level_start)
+        # Nothing to learn once the bottle has told us its own marks: the amount
+        # and the level drop come from the same span, so a "sample" would only
+        # restate the marks. The learned scale stays for bottles that send none.
+        if has_levels and not self.marks_known:
+            self._learn_scale(sip.volume_ml, level_start - level_stop)
 
         # Day rollover is keyed on wall-clock *now* (in HA's configured local
         # timezone), never on the sip's own timestamp. Buffered sips replayed
@@ -441,33 +584,33 @@ class BottleState:
             self.last_seen = sip.timestamp
 
         # Sip-exceeds-fill: bottle was clearly refilled out-of-band. Only used as
-        # a fallback while we have no weight anchor to track fill directly.
-        if self.weight_full_raw is None and sip.volume_ml > self.current_fill_ml:
-            self.current_fill_ml = max(0, self.bottle_size_ml - sip.volume_ml)
+        # a fallback while we have no scale to track fill directly.
+        if not anchored and sip.volume_ml > self.current_fill_ml:
+            self.current_fill_ml = max(0, round(self.bottle_size_ml - sip.volume_ml))
             self.last_refill_ts = sip.timestamp
             _LOGGER.info(
-                "REFILL (auto: sip exceeded fill) -> %dml after %dml sip",
+                "REFILL (auto: sip exceeded fill) -> %dml after %.0fml sip",
                 self.current_fill_ml,
                 sip.volume_ml,
             )
-        elif self.weight_full_raw is None:
-            # Sip-decrement fallback while we have no weight anchor.
-            self.current_fill_ml = max(0, self.current_fill_ml - sip.volume_ml)
+        elif not anchored:
+            # Sip-decrement fallback while we have no scale.
+            self.current_fill_ml = max(0, round(self.current_fill_ml - sip.volume_ml))
 
-        # The frame's "after" weight is the bottle's own settled reading right
-        # after this sip, so fill can't drift from what was just drunk.
-        # Only once an anchor exists: before that, the first reading would be
+        # The frame's "stop" level is the bottle's own reading right after this
+        # sip, so fill can't drift from what was just drunk. Only once there is a
+        # scale to read it against: before that, the first reading would be
         # adopted as "full", and a replayed sip from hours ago would then claim
         # the bottle is brim full.
-        if has_weights:
-            self._last_frame_weight_after = weight_after
-            if self.weight_full_raw is not None:
-                self.update_fill_from_weight(weight_after)
+        if has_levels:
+            self._last_frame_level_stop = level_stop
+            if anchored:
+                self.update_fill_from_weight(level_stop)
 
         return True
 
     @property
-    def total_today_ml(self) -> int:
+    def total_today_ml(self) -> float:
         # Late-day rollover: if no sip has come in yet today, we still want
         # the sensor to read 0 once midnight has passed (in HA's local zone).
         if self._local_date_str() != self._today_date:

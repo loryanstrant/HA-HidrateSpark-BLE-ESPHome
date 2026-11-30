@@ -30,12 +30,17 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         entity_category=EntityCategory.DIAGNOSTIC,
     ),
+    # Volumes are fractional since v0.4.0 — a sip is measured against the
+    # bottle's own marks, not a whole-percent byte. The full figure is kept in
+    # state and in history; what is shown is rounded, or a day's water would
+    # read "1487.3684210526317 mL".
     SensorEntityDescription(
         key="water_today",
         translation_key="water_today",
         native_unit_of_measurement=UnitOfVolume.MILLILITERS,
         device_class=SensorDeviceClass.VOLUME,
         state_class=SensorStateClass.TOTAL_INCREASING,
+        suggested_display_precision=0,
     ),
     SensorEntityDescription(
         key="water_lifetime",
@@ -43,6 +48,7 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
         native_unit_of_measurement=UnitOfVolume.MILLILITERS,
         device_class=SensorDeviceClass.VOLUME,
         state_class=SensorStateClass.TOTAL_INCREASING,
+        suggested_display_precision=0,
     ),
     SensorEntityDescription(
         key="current_fill",
@@ -62,6 +68,10 @@ SENSORS: tuple[SensorEntityDescription, ...] = (
         translation_key="last_sip_volume",
         native_unit_of_measurement=UnitOfVolume.MILLILITERS,
         device_class=SensorDeviceClass.VOLUME_STORAGE,
+        # One decimal, not none: the whole point of measuring against the
+        # bottle's own marks is that a small sip is about 0.65 mL, and whole
+        # millilitres would throw that away on the one reading it shows in.
+        suggested_display_precision=1,
     ),
     SensorEntityDescription(
         key="last_sip_time",

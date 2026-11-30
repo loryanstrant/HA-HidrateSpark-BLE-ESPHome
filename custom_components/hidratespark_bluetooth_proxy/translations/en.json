@@ -49,6 +49,51 @@
     },
     "binary_sensor": {
       "connected": { "name": "Connected" }
+    },
+    "button": {
+      "find": { "name": "Find bottle" },
+      "calibrate_empty": { "name": "Set empty mark" },
+      "calibrate_full": { "name": "Set full mark" }
+    },
+    "select": {
+      "glow_colour": {
+        "name": "Glow colour",
+        "state": {
+          "rainbow": "Rainbow",
+          "blue": "Blue",
+          "red": "Red",
+          "gold": "Gold",
+          "lime": "Lime",
+          "aqua": "Aqua",
+          "purple": "Purple",
+          "white": "White"
+        }
+      },
+      "glow_style": {
+        "name": "Glow style",
+        "state": {
+          "high": "Bright",
+          "medium": "Medium",
+          "low": "Dim",
+          "pulse": "Pulse",
+          "pulse_white": "Pulse white",
+          "effect_pulse": "Pulse effect",
+          "effect_spin": "Spin effect",
+          "effect_flash": "Flash effect"
+        }
+      }
+    },
+    "number": {
+      "daily_target": { "name": "Daily target" },
+      "reminder_interval": { "name": "Remind me every" }
+    },
+    "switch": {
+      "drink_reminders": { "name": "Drink reminders" },
+      "remind_when_on_track": { "name": "Remind even when on track" }
+    },
+    "time": {
+      "reminders_from": { "name": "Reminders from" },
+      "reminders_until": { "name": "Reminders until" }
     }
   }
 }

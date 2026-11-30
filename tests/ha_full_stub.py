@@ -59,6 +59,9 @@ class FakeBluetooth:
 
 BT = FakeBluetooth()
 
+# Timers registered through the stubbed event helper: (callback, interval).
+TIMERS = []
+
 
 # --------------------------------------------------------------- config flow
 
@@ -168,6 +171,13 @@ def install():
     core.callback = lambda f: f
     core.CALLBACK_TYPE = object
 
+    exc = _mod("homeassistant.exceptions")
+
+    class HomeAssistantError(Exception):
+        ...
+
+    exc.HomeAssistantError = HomeAssistantError
+
     _mod("homeassistant.components")
     bt = _mod("homeassistant.components.bluetooth")
     bt.BluetoothServiceInfoBleak = ServiceInfo
@@ -190,7 +200,18 @@ def install():
     _mod("homeassistant.data_entry_flow").FlowResult = dict
     const = _mod("homeassistant.const")
     const.CONF_ADDRESS = "address"
-    const.Platform = enum.Enum("Platform", {"BINARY_SENSOR": "binary_sensor", "SENSOR": "sensor"})
+    const.Platform = enum.Enum(
+        "Platform",
+        {
+            "BINARY_SENSOR": "binary_sensor",
+            "BUTTON": "button",
+            "NUMBER": "number",
+            "SELECT": "select",
+            "SENSOR": "sensor",
+            "SWITCH": "switch",
+            "TIME": "time",
+        },
+    )
 
     _mod("homeassistant.helpers.config_validation").positive_int = int
     dr = _mod("homeassistant.helpers.device_registry")
@@ -201,6 +222,16 @@ def install():
     disp = _mod("homeassistant.helpers.dispatcher")
     disp.async_dispatcher_send = lambda hass, signal: None
     disp.async_dispatcher_connect = lambda hass, signal, cb: (lambda: None)
+
+    # Timers: recorded rather than run, so a test can fire the daily clock
+    # resync itself instead of waiting a day for it.
+    ev = _mod("homeassistant.helpers.event")
+
+    def track_interval(hass, action, interval, **kw):
+        TIMERS.append((action, interval))
+        return lambda: TIMERS.remove((action, interval))
+
+    ev.async_track_time_interval = track_interval
 
 
 def load_package():

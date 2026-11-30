@@ -28,24 +28,30 @@ your Home Assistant install is in a closet on the other side of the house.
 
 This integration uses HA's `bluetooth` integration for transport, which means
 **any ESPHome Bluetooth proxy** in range of the bottle is enough — the proxy
-relays GATT operations back to HA, and this integration runs the same
-HydroSync handshake and frame parser end-to-end. The same code path also
+relays GATT operations back to HA, and this integration subscribes, decodes
+and commands the bottle end-to-end over that link. The same code path also
 works with a directly-attached USB or onboard adapter.
 
 ## Features
 
 - 🔋 Battery percentage
-- 💧 Per-sip events with timestamps and dedup (within ±2 s / same volume)
+- 💧 Per-sip events, measured against the bottle's own calibrated empty and full
+  marks (about 0.65 mL on a 621 mL bottle), de-duplicated on the frame's own
+  identity and on a 5 s / 0.5 mL window
 - 📊 Daily total (rolls at local midnight) and lifetime total
 - 🚰 Auto-refill detection (cap-open/close + weight delta ≥ 25 mL), plus
   refills spotted from the sip frames themselves when the cap event was missed
-- ⚖️ Live fill level from the on-bottle weight sensor (auto-calibrated, with a
-  per-bottle weight scale learned from your sips)
+- ⚖️ Live fill level from the on-bottle weight sensor, correct from the first
+  sip, with the learned per-bottle scale kept as a fallback
+- 🔦 **Find bottle** — make it light up when you have mislaid it
+- 🎨 **Glow colour** — eight colours, written and verified
+- ⏰ **Drink reminders you control** — your daily target, your interval, your
+  hours. Off by default
+- 📐 **Set empty / full marks** — hidden until you enable them
 - 🔀 Follows bottles that rotate their Bluetooth address (PRO 2) without
   creating duplicate devices
-- 🛟 Sip-exceeds-fill fallback when no weight anchor exists yet
 - 🔁 State persists across HA restarts via the Store API
-- 📥 Buffered sips replay on reconnect (recorded at arrival time; the observed frame format has no sip timestamp)
+- 📥 Buffered sips replay on reconnect, dated when they actually happened
 
 ## Supported bottles
 
@@ -107,6 +113,8 @@ the app disconnects. Recommended setups:
 
 ## Entities
 
+### Readings
+
 | Entity | Type |
 |---|---|
 | Battery | sensor (%, `battery`) |
@@ -116,14 +124,53 @@ the app disconnects. Recommended setups:
 | Current fill percent | sensor (%) |
 | Last sip volume | sensor (mL) |
 | Last sip time | sensor (timestamp) |
+| Sips today | sensor |
+| Refills today | sensor |
 | Bottle weight (raw) | diagnostic, disabled by default |
 | Connected | binary_sensor (connectivity) |
+
+### Controls
+
+| Entity | Type | Needs the bottle in range? |
+|---|---|---|
+| Find bottle | button | ● Yes |
+| Glow colour | select | ● Yes |
+| Glow style | select | ○ No — used by the reminders |
+| Daily target | number (mL) | ○ No — sent on the next sync |
+| Remind me every | number (minutes) | ○ No |
+| Reminders from / Reminders until | time | ○ No |
+| Drink reminders | switch | ○ No |
+| Remind even when on track | switch | ○ No |
+| Set empty mark | button, **disabled by default** | ● Yes |
+| Set full mark | button, **disabled by default** | ● Yes |
+
+Everything except **Find bottle** is grouped under *Configuration* on the
+device page. The controls that only store a preference stay usable while the
+bottle is away; the ones that must reach it show as unavailable instead of
+silently doing nothing.
+
+## Drink reminders
+
+The bottle holds twelve reminder slots and no clock of its own. Switch **Drink
+reminders** on and the integration fills those slots from your daily target,
+your interval and your hours, and sets the bottle's clock — on connect, on any
+change you make, and once a day.
+
+**Switching it on replaces whatever schedule the bottle was holding**,
+including one set with the official phone app. Until v0.4.0 this integration
+wrote a schedule inherited from another project onto every bottle on every
+connect; that is gone, and the leftovers are cleared once on upgrade. See
+[ADR-0002](docs/decisions/0002-correct-the-sip-frame-decode.md).
+
+Glow colour and calibration depend on the bottle's firmware family. A bottle
+that cannot do one of them shows the control as unavailable, with the reason in
+the log.
 
 ## What survives a disconnect
 
 | Data | Buffered on bottle? | Recovered on reconnect? |
 |---|---|---|
-| Sips (volume) | ● Yes | ● Replayed; timestamped when received, not at the original drink time |
+| Sips (volume) | ● Yes | ● Replayed, and dated when the sip actually happened — the frame carries how long ago it was |
 | Daily / lifetime totals | derived | ✅ Recomputed from replayed sips |
 | Battery | ✅ | ✅ Re-read on connect |
 | Current fill | ✅ | ✅ Snaps to true value within ~2 s |
@@ -137,8 +184,16 @@ the app disconnects. Recommended setups:
   experimental PRO 2 support, address-rotation recovery, options-flow fixes,
   sip-frame refill detection and the accompanying regression tests. The original
   contribution and commit authorship are preserved in the canonical project.
-- BLE handshake sequence and frame layout originally from
-  [HydroSync](https://github.com/maxperron/HydroSync) (GPL-3.0).
+- Sip-frame layout, command bytes, glow colours and schedule rows documented by
+  **[tech2urdoor/ha-hidrate-spark](https://github.com/tech2urdoor/ha-hidrate-spark)**
+  (MIT), worked out from a bottle and the Android app. Re-implemented here
+  against the same facts, with attribution; see
+  [docs/PROTOCOL.md](docs/PROTOCOL.md).
+- Earlier releases adapted their frame parser and a 13-step connect sequence
+  from [HydroSync](https://github.com/maxperron/HydroSync) (GPL-3.0). Both have
+  been replaced — the sequence was not a handshake, and the parser read three
+  fields wrongly
+  ([ADR-0002](docs/decisions/0002-correct-the-sip-frame-decode.md)).
 - Cap-state and weight-sensor characteristics reverse-engineered against
   HidrateSpark Steel/PRO firmware 80.18 on the nRF52832, documented in the
   upstream MQTT bridge.

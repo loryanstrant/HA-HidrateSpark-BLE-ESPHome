@@ -1,5 +1,7 @@
 """Migration, registry, options and discovery contracts with real HA objects."""
 
+from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from bleak.backends.device import BLEDevice
@@ -7,10 +9,15 @@ from homeassistant.components.bluetooth import BluetoothServiceInfoBleak
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.hidratespark_bluetooth_proxy import async_migrate_entry
+from custom_components.hidratespark_bluetooth_proxy import async_migrate_entry, protocol
+from custom_components.hidratespark_bluetooth_proxy.button import BUTTONS, HidrateSparkButton
 from custom_components.hidratespark_bluetooth_proxy.const import DOMAIN
 from custom_components.hidratespark_bluetooth_proxy.coordinator import HidrateSparkCoordinator
 from custom_components.hidratespark_bluetooth_proxy.entity import HidrateSparkEntity
+from custom_components.hidratespark_bluetooth_proxy.select import (
+    COLOUR_DESCRIPTION,
+    HidrateSparkColourSelect,
+)
 
 NAME = "h2o00003158"
 OLD = "AA:AA:AA:AA:AA:01"
@@ -93,6 +100,27 @@ async def test_options_flow_uses_real_injected_entry(hass):
     assert config.options["size_ml"] == 946
 
 
+async def test_changing_the_bottle_size_keeps_every_other_setting(hass):
+    """HA replaces entry.options wholesale with whatever the form returns.
+
+    The daily target, the reminder hours and the glow style all live in the
+    options, so a size-only form that handed back only the size would silently
+    reset every control the moment somebody opened Configure and saved.
+    """
+    config = entry(hass, options={
+        "size_ml": 621, "goal_ml": 2500, "manage_reminders": True,
+        "wake": "06:30:00", "light": "pulse",
+    })
+    result = await hass.config_entries.options.async_init(config.entry_id)
+    done = await hass.config_entries.options.async_configure(result["flow_id"],
+                                                           {"size_ml": 946})
+    assert done["type"] == "create_entry"
+    assert config.options == {
+        "size_ml": 946, "goal_ml": 2500, "manage_reminders": True,
+        "wake": "06:30:00", "light": "pulse",
+    }
+
+
 async def test_options_setup_does_not_use_runner_hardware(hass):
     """Keep real HA flows working on a Linux runner with no USB/BLE access."""
     config = entry(hass)
@@ -131,6 +159,147 @@ async def test_manual_address_does_not_duplicate_migrated_entry(hass):
     assert done["type"] == "abort"
     assert done["reason"] == "already_configured"
     assert len(hass.config_entries.async_entries(DOMAIN)) == 1
+
+
+async def setup_entry(hass):
+    """A fully set up entry, with the BLE loop stubbed out."""
+    config = entry(hass)
+    assert await async_migrate_entry(hass, config)
+    with patch(
+        "custom_components.hidratespark_bluetooth_proxy.coordinator.BottleClient.run",
+        new_callable=AsyncMock,
+    ):
+        assert await hass.config_entries.async_setup(config.entry_id)
+        await hass.async_block_till_done()
+    return config
+
+
+def entity_id(hass, platform, key):
+    return er.async_get(hass).async_get_entity_id(platform, DOMAIN, f"{OLD}_{key}")
+
+
+CONTROLS = {
+    "button": ("find", "calibrate_empty", "calibrate_full"),
+    "number": ("daily_target", "reminder_interval"),
+    "select": ("glow_colour", "glow_style"),
+    "switch": ("drink_reminders", "remind_when_on_track"),
+    "time": ("reminders_from", "reminders_until"),
+}
+
+
+async def test_every_control_entity_is_created(hass):
+    await setup_entry(hass)
+    missing = [
+        f"{platform}.{key}"
+        for platform, keys in CONTROLS.items()
+        for key in keys
+        if entity_id(hass, platform, key) is None
+    ]
+    assert not missing
+
+
+async def test_the_calibrate_buttons_are_hidden_until_switched_on(hass):
+    await setup_entry(hass)
+    entities = er.async_get(hass)
+    for key in ("calibrate_empty", "calibrate_full"):
+        assert entities.async_get(entity_id(hass, "button", key)).disabled_by is not None
+    assert entities.async_get(entity_id(hass, "button", "find")).disabled_by is None
+
+
+async def test_reminder_settings_are_editable_while_the_bottle_is_away(hass):
+    config = await setup_entry(hass)
+    await hass.services.async_call(
+        "number", "set_value",
+        {"entity_id": entity_id(hass, "number", "daily_target"), "value": 2500},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "time", "set_value",
+        {"entity_id": entity_id(hass, "time", "reminders_from"), "time": "06:30:00"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "select", "select_option",
+        {"entity_id": entity_id(hass, "select", "glow_style"), "option": "pulse"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "switch", "turn_on",
+        {"entity_id": entity_id(hass, "switch", "drink_reminders")},
+        blocking=True,
+    )
+    assert config.options["goal_ml"] == 2500
+    assert config.options["wake"] == "06:30:00"
+    assert config.options["light"] == "pulse"
+    assert config.options["manage_reminders"] is True
+
+
+async def test_the_controls_that_need_the_bottle_say_so_when_it_is_away(hass):
+    await setup_entry(hass)
+    for platform, key in (("button", "find"), ("select", "glow_colour")):
+        assert hass.states.get(entity_id(hass, platform, key)).state == "unavailable"
+
+
+async def test_fractional_volumes_are_shown_rounded(hass):
+    """Sip volumes became fractional in v0.4.0.
+
+    Without a display precision a day's water reads as something like
+    "1487.3684210526317 mL" on the dashboard.
+    """
+    await setup_entry(hass)
+    entities = er.async_get(hass)
+    shown = {
+        key: entities.async_get(entity_id(hass, "sensor", key))
+        .options["sensor"]["suggested_display_precision"]
+        for key in ("water_today", "water_lifetime", "last_sip_volume")
+    }
+    assert shown == {"water_today": 0, "water_lifetime": 0, "last_sip_volume": 1}
+
+
+def connected_on(hass, config, firmware):
+    """A coordinator that believes it is connected to `firmware`."""
+    coordinator = HidrateSparkCoordinator(hass, config, OLD, NAME, 621)
+    coordinator._connected = True
+    coordinator._client = SimpleNamespace(firmware=protocol.Firmware.parse(firmware))
+    return coordinator
+
+
+async def test_firmware_decides_whether_colour_and_calibrate_are_offered(hass):
+    """Only some firmware families keep a colour, or take their marks.
+
+    The README and the changelog both promise the control shows as unavailable
+    on a bottle that cannot do it, rather than accepting a command the bottle
+    would refuse.
+    """
+    config = entry(hass)
+    nordic = connected_on(hass, config, "80.18")   # colour yes, marks yes
+    telink = connected_on(hass, config, "104.0")   # colour no
+    ancient = connected_on(hass, config, "7.24")   # marks no (calibration is 8+)
+    calibrate = next(d for d in BUTTONS if d.key == "calibrate_empty")
+    find = next(d for d in BUTTONS if d.key == "find")
+
+    assert HidrateSparkColourSelect(nordic, COLOUR_DESCRIPTION).available
+    assert not HidrateSparkColourSelect(telink, COLOUR_DESCRIPTION).available
+    assert HidrateSparkButton(nordic, calibrate).available
+    assert not HidrateSparkButton(ancient, calibrate).available
+    assert HidrateSparkButton(ancient, find).available, "find works on every firmware"
+
+
+async def test_the_clock_is_resynced_daily_and_the_timer_is_taken_down(hass):
+    """The bottle has no clock of its own, so the one we set it drifts."""
+    config = entry(hass)
+    assert await async_migrate_entry(hass, config)
+    coordinator = HidrateSparkCoordinator(hass, config, OLD, NAME, 621)
+    with patch("custom_components.hidratespark_bluetooth_proxy.coordinator"
+               ".async_track_time_interval") as timer, \
+         patch("custom_components.hidratespark_bluetooth_proxy.coordinator.BottleClient.run",
+               new_callable=AsyncMock):
+        await coordinator.async_start()
+        assert timer.call_args.args[1:] == (
+            coordinator._async_daily_resync, timedelta(hours=24),
+        )
+        await coordinator.async_stop()
+        timer.return_value.assert_called_once()
 
 
 async def test_coordinator_registers_and_unsubscribes_matchers(hass):
