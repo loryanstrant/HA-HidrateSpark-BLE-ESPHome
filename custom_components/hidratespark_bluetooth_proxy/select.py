@@ -68,6 +68,13 @@ class HidrateSparkColourSelect(_Select):
     """The colour the bottle glows. Held on the bottle, not in HA."""
 
     @property
+    def available(self) -> bool:
+        # Only the Steel and Nordic firmware families keep a colour we can
+        # write. On anything else the control shows as unavailable rather than
+        # accepting a colour the bottle would refuse.
+        return self._coordinator.connected and self._coordinator.can_set_colour
+
+    @property
     def current_option(self) -> Optional[str]:
         return self._coordinator.colour
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from homeassistant.components import bluetooth
@@ -30,6 +31,7 @@ from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.util import dt as dt_util
 
 from . import protocol
@@ -57,6 +59,12 @@ from .state import BottleState, Sip
 _LOGGER = logging.getLogger(__name__)
 
 SIGNAL_UPDATE = f"{DOMAIN}_update_{{entry_id}}"
+
+# The bottle has no clock of its own: it is told the time of day when the
+# schedule is written, and from then on it counts on its own. A bottle that
+# stays connected for weeks would drift, so the schedule — the clock with it —
+# is re-sent once a day while reminders are switched on.
+CLOCK_RESYNC_INTERVAL = timedelta(hours=24)
 
 
 def _stable_name(*candidates: Optional[str]) -> Optional[str]:
@@ -115,6 +123,7 @@ class HidrateSparkCoordinator:
         self._client: Optional[BottleClient] = None
         self._task: Optional[asyncio.Task] = None
         self._unsub_adverts: list[CALLBACK_TYPE] = []
+        self._unsub_resync: Optional[CALLBACK_TYPE] = None
         self._battery_pct: Optional[int] = None
         self._connected = False
         self.last_error: Optional[str] = None
@@ -150,6 +159,17 @@ class HidrateSparkCoordinator:
         """Whether this bottle's firmware keeps a glow colour we can write."""
         firmware = self._client.firmware if self._client is not None else None
         return firmware is not None and firmware.can_set_colour
+
+    @property
+    def can_calibrate(self) -> bool:
+        """Whether this bottle's firmware takes its empty and full marks.
+
+        A firmware we could not read is treated as able, which is what
+        :meth:`ble.BottleClient._require_calibration` does: the command is
+        attempted rather than hidden behind a guess about an unparsed version.
+        """
+        firmware = self._client.firmware if self._client is not None else None
+        return firmware is None or firmware.calibrates
 
     # ---------------------------------------------------------------- lifecycle
 
@@ -188,14 +208,31 @@ class HidrateSparkCoordinator:
                 )
             )
 
+        self._unsub_resync = async_track_time_interval(
+            self.hass, self._async_daily_resync, CLOCK_RESYNC_INTERVAL
+        )
+
         self._task = self.hass.async_create_background_task(
             self._client.run(), name=f"hidratespark-{self.device_key}"
         )
+
+    async def _async_daily_resync(self, _now: Optional[datetime] = None) -> None:
+        """Re-send the schedule once a day, to reset the bottle's clock.
+
+        Only while reminders are switched on — there is no schedule to keep
+        accurate otherwise. A bottle that is away is skipped silently: the next
+        connection writes the schedule with a fresh clock anyway.
+        """
+        if self.option(CONF_MANAGE_REMINDERS):
+            await self.async_sync_reminders()
 
     async def async_stop(self) -> None:
         for unsub in self._unsub_adverts:
             unsub()
         self._unsub_adverts = []
+        if self._unsub_resync is not None:
+            self._unsub_resync()
+            self._unsub_resync = None
         if self._client is not None:
             await self._client.stop()
         if self._task is not None:
@@ -363,20 +400,25 @@ class HidrateSparkCoordinator:
     async def _handle_ready(self) -> None:
         """Run once per connection, as soon as the bottle is answering.
 
-        Two jobs: wipe the leftover glow schedule the old 13-step handshake
-        wrote (once per bottle, ever), and bring the bottle in line with the
+        Three jobs: wipe the leftover glow schedule the old 13-step handshake
+        wrote (once per bottle, ever), carry out a wipe that was owed from a
+        time the bottle was away, and bring the bottle in line with the
         reminder settings if reminders are switched on.
         """
         client = self._client
         if client is None:
             return
-        if not self.state.schedule_cleared:
+        # One wipe covers both reasons for owing one: the never-yet-wiped
+        # leftover, and a switch-off that happened while the bottle was away.
+        first_wipe = not self.state.schedule_cleared
+        if first_wipe or self.state.schedule_clear_pending:
             try:
                 await client.async_clear_schedule()
-            except Exception as err:  # noqa: BLE001 — retried on the next connect
+            except Exception as err:  # noqa: BLE001 — stays owed, retried next time
                 _LOGGER.warning("could not clear the bottle's glow schedule: %s", err)
             else:
                 self.state.schedule_cleared = True
+                self.state.schedule_clear_pending = False
                 await self.state.async_save()
         self._colour = await client.async_read_colour()
         if self.option(CONF_MANAGE_REMINDERS):
@@ -397,15 +439,48 @@ class HidrateSparkCoordinator:
             self.entry, options={**self.entry.options, key: value}
         )
         self._notify()
-        if key == CONF_MANAGE_REMINDERS and not value:
-            # Switched off: take our schedule back off the bottle rather than
-            # leaving it glowing to a schedule nothing is maintaining.
-            await self._run_on_bottle(
-                "clear the glow schedule", lambda client: client.async_clear_schedule()
-            )
-            return
+        if key == CONF_MANAGE_REMINDERS:
+            if not value:
+                # Switched off: take our schedule back off the bottle rather
+                # than leaving it glowing to a schedule nothing is maintaining.
+                await self._async_clear_schedule()
+                return
+            # Switched on: whatever wipe was owed is about to be overwritten by
+            # the schedule itself, so it is no longer owed.
+            self.state.schedule_clear_pending = False
         if self.option(CONF_MANAGE_REMINDERS):
             await self.async_sync_reminders()
+
+    async def _async_clear_schedule(self) -> None:
+        """Take the reminder schedule off the bottle, now or on reconnect.
+
+        The switch is settable while the bottle is out of range, so a wipe that
+        cannot happen yet is remembered and carried out by ``_handle_ready`` on
+        the next connection. Without that the switch would read off while the
+        bottle carried on glowing to the schedule for good. A bottle that is
+        present but refuses the write still raises, because somebody is
+        standing there watching the switch.
+        """
+        client = self._client
+        if client is None or not client.connected:
+            self.state.schedule_clear_pending = True
+            await self.state.async_save()
+            _LOGGER.info(
+                "%s is not connected; its glow schedule will be cleared on the "
+                "next connection",
+                self.name,
+            )
+            return
+        try:
+            await client.async_clear_schedule()
+        except Exception as err:  # noqa: BLE001 — surfaced to whoever flipped it
+            self.state.schedule_clear_pending = True
+            await self.state.async_save()
+            raise HomeAssistantError(
+                f"could not clear the glow schedule: {err}"
+            ) from err
+        self.state.schedule_clear_pending = False
+        await self.state.async_save()
 
     def _glow_settings(self) -> protocol.GlowSettings:
         light = protocol.LIGHTS.get(

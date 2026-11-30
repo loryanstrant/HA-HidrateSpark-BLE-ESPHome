@@ -26,6 +26,9 @@ class HidrateSparkButtonDescription(ButtonEntityDescription):
     """A button and the coordinator call it makes."""
 
     press_fn: Callable[[HidrateSparkCoordinator], Awaitable[None]]
+    # A condition on top of "the bottle is connected", for the commands only
+    # some firmware families take. Default: every firmware takes it.
+    supported_fn: Callable[[HidrateSparkCoordinator], bool] = lambda _coordinator: True
 
 
 BUTTONS: tuple[HidrateSparkButtonDescription, ...] = (
@@ -42,6 +45,7 @@ BUTTONS: tuple[HidrateSparkButtonDescription, ...] = (
         entity_category=EntityCategory.CONFIG,
         entity_registry_enabled_default=False,
         press_fn=lambda coordinator: coordinator.async_calibrate_empty(),
+        supported_fn=lambda coordinator: coordinator.can_calibrate,
     ),
     HidrateSparkButtonDescription(
         key="calibrate_full",
@@ -50,6 +54,7 @@ BUTTONS: tuple[HidrateSparkButtonDescription, ...] = (
         entity_category=EntityCategory.CONFIG,
         entity_registry_enabled_default=False,
         press_fn=lambda coordinator: coordinator.async_calibrate_full(),
+        supported_fn=lambda coordinator: coordinator.can_calibrate,
     ),
 )
 
@@ -75,6 +80,12 @@ class HidrateSparkButton(HidrateSparkEntity, ButtonEntity):
     ) -> None:
         super().__init__(coordinator, description.key)
         self.entity_description = description
+
+    @property
+    def available(self) -> bool:
+        return super().available and self.entity_description.supported_fn(
+            self._coordinator
+        )
 
     async def async_press(self) -> None:
         await self.entity_description.press_fn(self._coordinator)

@@ -226,7 +226,14 @@ class HidrateSparkOptionsFlow(OptionsFlow):
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            # The options are where every control's setting lives — the daily
+            # target, the reminder hours, the glow style. HA replaces
+            # entry.options wholesale with whatever is returned here, so this
+            # form must hand back the existing settings alongside the size it
+            # asked about, or saving it would silently reset all of them.
+            return self.async_create_entry(
+                title="", data={**self.config_entry.options, **user_input}
+            )
         current = self.config_entry.options.get(
             CONF_SIZE_ML, self.config_entry.data.get(CONF_SIZE_ML, DEFAULT_SIZE_ML)
         )

@@ -137,6 +137,13 @@ class BottleState:
         # been wiped. Persisted, so it happens once per bottle and never again.
         self.schedule_cleared: bool = False
 
+        # Set when drink reminders were switched off but the schedule could not
+        # be taken off the bottle at the time — out of range, or the write was
+        # refused. Persisted, so the wipe still happens on the next connection
+        # instead of leaving the bottle glowing to a schedule nothing is
+        # maintaining. Cleared as soon as the wipe lands.
+        self.schedule_clear_pending: bool = False
+
         # Per-bottle raw-units-per-mL, learned from sip frames (issue #11).
         # Pooled as decaying sums of (raw weight drop, mL); see raw_per_ml.
         self._scale_raw_sum: float = 0.0
@@ -160,6 +167,7 @@ class BottleState:
         self.mark_empty_raw = data.get("mark_empty_raw")
         self.mark_full_raw = data.get("mark_full_raw")
         self.schedule_cleared = bool(data.get("schedule_cleared", False))
+        self.schedule_clear_pending = bool(data.get("schedule_clear_pending", False))
         self.weight_full_raw = data.get("weight_full_raw")
         self.weight_empty_raw = data.get("weight_empty_raw")
         self._scale_raw_sum = float(data.get("scale_raw_sum") or 0.0)
@@ -204,6 +212,7 @@ class BottleState:
                 "mark_empty_raw": self.mark_empty_raw,
                 "mark_full_raw": self.mark_full_raw,
                 "schedule_cleared": self.schedule_cleared,
+                "schedule_clear_pending": self.schedule_clear_pending,
                 "weight_full_raw": self.weight_full_raw,
                 "weight_empty_raw": self.weight_empty_raw,
                 "scale_raw_sum": self._scale_raw_sum,

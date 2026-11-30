@@ -10,6 +10,9 @@ this file holds:
   * several changes in a row end in one schedule write, not five;
   * the leftover schedule the old handshake wrote is wiped once per bottle, and
     a failed wipe is retried on the next connection;
+  * switching reminders off while the bottle is away does not throw, and the
+    schedule is still taken off it on the next connection;
+  * the schedule — and with it the bottle's clock — is re-sent once a day;
   * a control pressed while the bottle is away says so instead of failing
     silently.
 
@@ -151,6 +154,38 @@ class SetOptionTest(unittest.TestCase):
         with self.assertRaises(HomeAssistantError):
             asyncio.run(c.async_set_option(const.CONF_MANAGE_REMINDERS, False))
         self.assertFalse(c.option(const.CONF_MANAGE_REMINDERS), "the setting still stuck")
+        self.assertTrue(
+            c.state.schedule_clear_pending, "and the wipe is still owed, so it is retried"
+        )
+
+    def test_switching_reminders_off_while_the_bottle_is_away_does_not_fail(self):
+        # The switch is settable while the bottle is out of range, so switching
+        # it off must not throw at whoever flipped it. The wipe is remembered.
+        c = make_coordinator(options={const.CONF_MANAGE_REMINDERS: True})
+        c._client.connected = False
+        asyncio.run(c.async_set_option(const.CONF_MANAGE_REMINDERS, False))
+        self.assertFalse(c.option(const.CONF_MANAGE_REMINDERS))
+        self.assertEqual(names(c._client), [], "nothing could be written")
+        self.assertTrue(c.state.schedule_clear_pending)
+
+    def test_the_owed_wipe_happens_on_the_next_connection(self):
+        c = make_coordinator(options={const.CONF_MANAGE_REMINDERS: True})
+        c.state.schedule_cleared = True  # the once-ever wipe is long done
+        c._client.connected = False
+        asyncio.run(c.async_set_option(const.CONF_MANAGE_REMINDERS, False))
+        c._client.connected = True
+        asyncio.run(c._handle_ready())
+        self.assertEqual(names(c._client), ["clear", "read_colour"])
+        self.assertFalse(c.state.schedule_clear_pending)
+
+    def test_switching_reminders_back_on_cancels_the_owed_wipe(self):
+        # The schedule write overwrites every row anyway, so wiping first would
+        # only undo what was just asked for.
+        c = make_coordinator(options={const.CONF_MANAGE_REMINDERS: True})
+        c._client.connected = False
+        asyncio.run(c.async_set_option(const.CONF_MANAGE_REMINDERS, False))
+        asyncio.run(c.async_set_option(const.CONF_MANAGE_REMINDERS, True))
+        self.assertFalse(c.state.schedule_clear_pending)
 
 
 class GlowSettingsTest(unittest.TestCase):
@@ -315,6 +350,37 @@ class PressedControlTest(unittest.TestCase):
         self.assertTrue(make_coordinator(firmware="80.18").can_set_colour)
         self.assertFalse(make_coordinator(firmware="104.0").can_set_colour)
         self.assertFalse(make_coordinator(firmware=None).can_set_colour)
+
+    def test_whether_this_bottle_can_be_calibrated_comes_from_its_firmware(self):
+        self.assertTrue(make_coordinator(firmware="80.18").can_calibrate)
+        self.assertFalse(make_coordinator(firmware="7.24").can_calibrate)
+        # A version string we could not read is attempted, not refused, which
+        # is what the BLE layer does: the bytes are harmless on a bottle that
+        # ignores them, and refusing would lock out every unparsed firmware.
+        self.assertTrue(make_coordinator(firmware=None).can_calibrate)
+
+
+class DailyResyncTest(unittest.TestCase):
+    """The bottle has no clock, so the one we set it drifts (README, reminders)."""
+
+    def test_the_resync_runs_once_a_day(self):
+        self.assertEqual(coordinator.CLOCK_RESYNC_INTERVAL.total_seconds(), 24 * 3600)
+
+    def test_the_resync_rewrites_the_schedule_which_carries_the_clock(self):
+        c = make_coordinator(options={const.CONF_MANAGE_REMINDERS: True})
+        asyncio.run(c._async_daily_resync())
+        self.assertEqual(names(c._client), ["reminders"])
+
+    def test_nothing_is_resent_while_reminders_are_off(self):
+        c = make_coordinator()
+        asyncio.run(c._async_daily_resync())
+        self.assertEqual(names(c._client), [])
+
+    def test_a_resync_with_the_bottle_away_is_left_to_the_next_connection(self):
+        c = make_coordinator(options={const.CONF_MANAGE_REMINDERS: True})
+        c._client.connected = False
+        asyncio.run(c._async_daily_resync())  # must not raise
+        self.assertEqual(names(c._client), [])
 
 
 class DayTotalTest(unittest.TestCase):

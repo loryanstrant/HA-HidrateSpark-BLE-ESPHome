@@ -59,6 +59,9 @@ class FakeBluetooth:
 
 BT = FakeBluetooth()
 
+# Timers registered through the stubbed event helper: (callback, interval).
+TIMERS = []
+
 
 # --------------------------------------------------------------- config flow
 
@@ -219,6 +222,16 @@ def install():
     disp = _mod("homeassistant.helpers.dispatcher")
     disp.async_dispatcher_send = lambda hass, signal: None
     disp.async_dispatcher_connect = lambda hass, signal, cb: (lambda: None)
+
+    # Timers: recorded rather than run, so a test can fire the daily clock
+    # resync itself instead of waiting a day for it.
+    ev = _mod("homeassistant.helpers.event")
+
+    def track_interval(hass, action, interval, **kw):
+        TIMERS.append((action, interval))
+        return lambda: TIMERS.remove((action, interval))
+
+    ev.async_track_time_interval = track_interval
 
 
 def load_package():

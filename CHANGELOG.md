@@ -24,6 +24,8 @@ empty and full marks.
   reads it back, and tells you if it did not stick. Not available on every firmware.
 - **Drink reminders you control** — a daily target, how often to remind you, and the hours to
   do it between. Off by default; nothing is written to the bottle until you switch them on.
+  The bottle has no clock of its own, so it is told the time whenever the schedule is written
+  and again once a day, which keeps the reminders landing at the hours you picked.
 - **Set empty mark / Set full mark** — tell the bottle it is empty, or full, right now. These
   are **hidden until you enable them** in the entity settings, because calibrating at the
   wrong moment makes every later measurement worse.
