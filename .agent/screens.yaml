@@ -1,0 +1,4 @@
+# Where this integration's interface is used. Home Assistant draws the rows
+# itself from the entity registry, so the surfaces are HA's own: a dashboard or
+# device page on a computer, and the companion app on a phone.
+screens: [desktop, phone]

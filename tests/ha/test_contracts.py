@@ -133,6 +133,85 @@ async def test_manual_address_does_not_duplicate_migrated_entry(hass):
     assert len(hass.config_entries.async_entries(DOMAIN)) == 1
 
 
+async def setup_entry(hass):
+    """A fully set up entry, with the BLE loop stubbed out."""
+    config = entry(hass)
+    assert await async_migrate_entry(hass, config)
+    with patch(
+        "custom_components.hidratespark_bluetooth_proxy.coordinator.BottleClient.run",
+        new_callable=AsyncMock,
+    ):
+        assert await hass.config_entries.async_setup(config.entry_id)
+        await hass.async_block_till_done()
+    return config
+
+
+def entity_id(hass, platform, key):
+    return er.async_get(hass).async_get_entity_id(platform, DOMAIN, f"{OLD}_{key}")
+
+
+CONTROLS = {
+    "button": ("find", "calibrate_empty", "calibrate_full"),
+    "number": ("daily_target", "reminder_interval"),
+    "select": ("glow_colour", "glow_style"),
+    "switch": ("drink_reminders", "remind_when_on_track"),
+    "time": ("reminders_from", "reminders_until"),
+}
+
+
+async def test_every_control_entity_is_created(hass):
+    await setup_entry(hass)
+    missing = [
+        f"{platform}.{key}"
+        for platform, keys in CONTROLS.items()
+        for key in keys
+        if entity_id(hass, platform, key) is None
+    ]
+    assert not missing
+
+
+async def test_the_calibrate_buttons_are_hidden_until_switched_on(hass):
+    await setup_entry(hass)
+    entities = er.async_get(hass)
+    for key in ("calibrate_empty", "calibrate_full"):
+        assert entities.async_get(entity_id(hass, "button", key)).disabled_by is not None
+    assert entities.async_get(entity_id(hass, "button", "find")).disabled_by is None
+
+
+async def test_reminder_settings_are_editable_while_the_bottle_is_away(hass):
+    config = await setup_entry(hass)
+    await hass.services.async_call(
+        "number", "set_value",
+        {"entity_id": entity_id(hass, "number", "daily_target"), "value": 2500},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "time", "set_value",
+        {"entity_id": entity_id(hass, "time", "reminders_from"), "time": "06:30:00"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "select", "select_option",
+        {"entity_id": entity_id(hass, "select", "glow_style"), "option": "pulse"},
+        blocking=True,
+    )
+    await hass.services.async_call(
+        "switch", "turn_on",
+        {"entity_id": entity_id(hass, "switch", "drink_reminders")},
+        blocking=True,
+    )
+    assert config.options["goal_ml"] == 2500
+    assert config.options["wake"] == "06:30:00"
+    assert config.options["light"] == "pulse"
+    assert config.options["manage_reminders"] is True
+
+
+async def test_the_controls_that_need_the_bottle_say_so_when_it_is_away(hass):
+    await setup_entry(hass)
+    for platform, key in (("button", "find"), ("select", "glow_colour")):
+        assert hass.states.get(entity_id(hass, platform, key)).state == "unavailable"
+
+
 async def test_coordinator_registers_and_unsubscribes_matchers(hass):
     config = entry(hass)
     assert await async_migrate_entry(hass, config)

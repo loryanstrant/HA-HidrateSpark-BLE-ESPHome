@@ -73,8 +73,32 @@ DEVICE_INFO_CHARS: Final[dict[str, str]] = {
 
 # BLE: discovered on firmware 80.18 (nRF52832)
 CHAR_WEIGHT: Final = "1807a063-4e2d-4636-981a-35e93d1c7b94"
-# Cap-state notifications share UUID with the DEBUG handshake characteristic
+# Cap-state notifications share UUID with the DEBUG characteristic
 CHAR_CAP: Final = CHAR_DEBUG
+
+# BLE: characteristics used by the bottle controls. UUIDs documented by
+# tech2urdoor/ha-hidrate-spark (MIT); see docs/PROTOCOL.md.
+CHAR_GLOW_NOW: Final = "a1d9a5bf-f5d8-49f3-a440-e6bf27440cb0"
+CHAR_GLOW_COLOUR: Final = "b810e826-cf05-4b46-a725-07bc0fa2e5d9"
+CHAR_SETTINGS: Final = "31fb5b6c-0166-4c97-ba1d-bf0a82fbbcb6"
+CHAR_SERIAL_NUMBER: Final = "00002a25-0000-1000-8000-00805f9b34fb"
+
+# BLE: characteristics this integration must never write to. CAPACITY and
+# RUNNING_TOTAL hold the bottle's own idea of its size and total, and the two
+# firmware channels are the way into a firmware update we have nothing to offer.
+# Held by a test (tests/test_never_write.py).
+CHAR_CAPACITY: Final = "316c4914-1f59-462e-af06-185418674c0c"
+CHAR_RUNNING_TOTAL: Final = "6ac24e8b-056c-4077-8221-8f816ade71e6"
+CHAR_FIRMWARE_UPDATE: Final = "00060001-f8ce-11e4-abf4-0002a5d5c51b"
+CHAR_FIRMWARE_UPDATE_SMP: Final = "da2e7828-fbce-4e01-ae9e-261174997c48"
+NEVER_WRITE: Final[frozenset[str]] = frozenset(
+    {
+        CHAR_CAPACITY,
+        CHAR_RUNNING_TOTAL,
+        CHAR_FIRMWARE_UPDATE,
+        CHAR_FIRMWARE_UPDATE_SMP,
+    }
+)
 
 # Drain command — single byte written to the data char to ack a sip record
 DRAIN_BYTE: Final = bytes([0x57])
@@ -92,12 +116,6 @@ MAX_IDENTICAL_SIP_FRAMES: Final = 5
 # A single sip claiming this much of the bottle's capacity is not a drink, it is
 # a bad byte. The largest genuine sip in the logged corpus is 47%.
 MAX_SIP_PCT: Final = 100
-# Each frame carries the bottle's own raw weight before and after the sip, so a
-# frame can be checked against itself. Reject when the claimed volume exceeds
-# this multiple of what the frame's own weight delta supports. Across the logged
-# corpus every genuine frame sits at <= 0.85x, and the corrupt one at ~26x, so
-# there is roughly 3.5x of margin before a real sip is ever at risk.
-SIP_WEIGHT_CHECK_HEADROOM: Final = 3.0
 # Allowance, as a fraction of bottle capacity, for `current_fill_ml` lagging an
 # out-of-band refill before we call a sip "more water than the bottle held".
 SIP_FILL_SLACK_FRACTION: Final = 0.1
@@ -141,30 +159,60 @@ REFILL_DEDUP_WINDOW_S: Final = 120.0
 # a bigger jump in a frame's 'before' weight is a corrupt byte, not water.
 REFILL_MAX_BOTTLES: Final = 1.3
 
-# 13-step handshake from HydroSync. Each tuple is (target_char, hex_payload).
-# Writes are 50 ms apart.
-HANDSHAKE_COMMANDS: Final[list[tuple[str, str]]] = [
-    ("DEBUG", "2100d1"),
-    ("SET_POINT", "92"),
-    ("DEBUG", "2200f7"),
-    ("SET_POINT", "7700000032d70000"),
-    ("SET_POINT", "00341b00e0790000"),
-    ("SET_POINT", "02345200c0a80000"),
-    ("SET_POINT", "03346e0030c00000"),
-    ("SET_POINT", "04348900a0d70000"),
-    ("SET_POINT", "0534a50010ef0000"),
-    ("SET_POINT", "0634c00080060100"),
-    ("SET_POINT", "0734dc00f01d0100"),
-    ("SET_POINT", "0834000000000000"),
-    ("SET_POINT", "0934000000000000"),
-]
-HANDSHAKE_INTERVAL_S: Final = 0.05
+# Interval between consecutive writes in a multi-write sequence (the schedule is
+# twelve rows plus a few commands). The bottle drops writes sent back to back.
+WRITE_INTERVAL_S: Final = 0.05
 
 # Sip dedup window — wider than the upstream MQTT bridge because BLE relay
 # via an ESPHome proxy can add a few seconds of timestamp jitter on replays.
 SIP_DEDUP_WINDOW: Final = 50  # check against last N sips
 SIP_DEDUP_TIMESTAMP_TOLERANCE_S: Final = 5
+# Amounts are fractional since v0.4.0, so a replayed record matches to within a
+# rounding error rather than exactly.
+SIP_DEDUP_VOLUME_TOLERANCE_ML: Final = 0.5
 
-# Persistence storage
-STORAGE_VERSION: Final = 1
+# Persistence storage. Version 2 clears the schedule HydroSync's 13-step
+# handshake left on the bottle; see docs/decisions/0002-correct-the-sip-frame-decode.md.
+STORAGE_VERSION: Final = 2
 STORAGE_KEY_PREFIX: Final = "hidratespark"
+
+# --------------------------------------------------------------------------- #
+# Bottle controls (release 0.4.0)
+#
+# These live in the config entry's options so they survive a restart and can be
+# set from the entities without a reload. Reminders are OFF by default: turning
+# them on replaces whatever schedule the bottle was holding.
+# --------------------------------------------------------------------------- #
+CONF_MANAGE_REMINDERS: Final = "manage_reminders"
+CONF_GOAL_ML: Final = "goal_ml"
+CONF_FREQUENCY_MIN: Final = "frequency_min"
+CONF_WAKE: Final = "wake"
+CONF_SLEEP: Final = "sleep"
+CONF_LIGHT: Final = "light"
+CONF_GLOW_ALWAYS: Final = "glow_always"
+CONF_GLOW_COLOUR: Final = "glow_colour"
+
+DEFAULT_MANAGE_REMINDERS: Final = False
+DEFAULT_GOAL_ML: Final = 2000
+DEFAULT_FREQUENCY_MIN: Final = 60
+DEFAULT_WAKE: Final = "07:00:00"
+DEFAULT_SLEEP: Final = "22:00:00"
+DEFAULT_LIGHT: Final = "high"
+DEFAULT_GLOW_ALWAYS: Final = False
+
+# (min, max, step) for the number entities.
+GOAL_RANGE: Final[tuple[int, int, int]] = (100, 10000, 50)
+FREQUENCY_RANGE: Final[tuple[int, int, int]] = (0, 720, 5)
+
+OPTION_DEFAULTS: Final[dict[str, object]] = {
+    CONF_MANAGE_REMINDERS: DEFAULT_MANAGE_REMINDERS,
+    CONF_GOAL_ML: DEFAULT_GOAL_ML,
+    CONF_FREQUENCY_MIN: DEFAULT_FREQUENCY_MIN,
+    CONF_WAKE: DEFAULT_WAKE,
+    CONF_SLEEP: DEFAULT_SLEEP,
+    CONF_LIGHT: DEFAULT_LIGHT,
+    CONF_GLOW_ALWAYS: DEFAULT_GLOW_ALWAYS,
+}
+
+# How long to wait for a glow-colour read-back to confirm a write.
+COLOUR_VERIFY_TIMEOUT_S: Final = 5.0

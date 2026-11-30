@@ -5,6 +5,11 @@ test_sip_redrain.py) through BottleState. Their before/after pairs contain three
 refills between sips (+831, +315 and +890 raw) and imply ~1.59 raw/mL, not the
 1.305 measured on a 32oz bottle.
 
+Most of these replay without the bottle's own calibration marks, which is how
+the learned-scale fallback gets exercised. BottlesOwnMarksTest replays the same
+frames WITH the marks they really carry, which is what v0.4.0 reads: the marks
+are the bottle's own scale, so nothing has to be learned at all.
+
 Run: python3 tests/test_frame_weights.py
 """
 
@@ -41,13 +46,26 @@ def decode(hexframe, size_ml=621):
     )
 
 
-def replay(b, frames=GOOD_FRAMES, start_ts=1_000_000.0):
+def marks(hexframe):
+    """The bottle's own empty and full marks, which every frame carries."""
+    b = bytes.fromhex(hexframe)
+    return int.from_bytes(b[8:10], "little"), int.from_bytes(b[10:12], "little")
+
+
+def replay(b, frames=GOOD_FRAMES, start_ts=1_000_000.0, with_marks=False):
+    """Replay frames through the state. `with_marks` hands over the bottle's own
+    calibrated marks as well, which is what a real frame always carries; without
+    them the learned-scale fallback is what gets exercised."""
     counted = []
     for i, h in enumerate(frames):
         vol, before, after = decode(h, b.bottle_size_ml)
+        empty, full = marks(h) if with_marks else (0, 0)
         sip = Sip(timestamp=start_ts + 600 * i, volume_ml=vol)
         counted.append(
-            b.add_sip(sip, weight_before=before, weight_after=after)
+            b.add_sip(
+                sip, weight_before=before, weight_after=after,
+                mark_empty=empty, mark_full=full,
+            )
         )
     return counted
 
@@ -72,6 +90,88 @@ class LearnedScaleTest(unittest.TestCase):
         b = bottle()
         b.add_sip(Sip(1.0, 100), weight_before=40000, weight_after=39000)  # 10/mL
         self.assertEqual(b.raw_per_ml, state.RAW_UNITS_PER_ML)
+
+
+class BottlesOwnMarksTest(unittest.TestCase):
+    """The bottle's own calibrated marks beat anything we can learn.
+
+    Every frame carries them (empty 34677, full 35626 on this bottle), and the
+    span between them is the bottle's capacity by definition — so with marks
+    there is nothing to learn and nothing to drift.
+    """
+
+    EMPTY, FULL = 34677, 35626
+    SCALE = (FULL - EMPTY) / 621  # ~1.528 raw units per mL
+
+    def test_the_scale_comes_straight_from_the_marks(self):
+        b = bottle()
+        replay(b, with_marks=True)
+        self.assertTrue(b.marks_known)
+        self.assertAlmostEqual(b.raw_per_ml, self.SCALE, places=4)
+
+    def test_nothing_is_learned_once_the_marks_are_known(self):
+        # A learned "sample" from a marked frame would only restate the marks.
+        b = bottle()
+        replay(b, with_marks=True)
+        self.assertEqual(b._scale_ml_sum, 0)
+        self.assertEqual(b._scale_raw_sum, 0)
+
+    def test_the_marks_override_a_scale_already_learned(self):
+        b = bottle()
+        replay(b)  # learns ~1.59 the hard way
+        self.assertAlmostEqual(b.raw_per_ml, 1.59, delta=0.03)
+        self.assertTrue(b.note_marks(self.EMPTY, self.FULL))
+        self.assertAlmostEqual(b.raw_per_ml, self.SCALE, places=4)
+        self.assertGreater(b._scale_ml_sum, 0, "the learned scale stays as a fallback")
+
+    def test_fill_is_read_off_the_marks(self):
+        b = bottle()
+        replay(b, GOOD_FRAMES[:3], with_marks=True)
+        # The third frame leaves the level at 34715, 38 raw units above the
+        # bottle's own empty mark: 25 mL of a 621 mL bottle.
+        self.assertEqual(b.current_fill_ml, 25)
+
+    def test_marks_the_wrong_way_round_are_ignored(self):
+        b = bottle()
+        for label, empty, full in (
+            ("both zero", 0, 0),
+            ("reversed", self.FULL, self.EMPTY),
+            ("identical", self.FULL, self.FULL),
+        ):
+            with self.subTest(label):
+                self.assertFalse(b.note_marks(empty, full))
+                self.assertFalse(b.marks_known)
+
+    def test_a_reading_outside_the_marks_is_not_believed(self):
+        # Bottle on its charger, tilted, or mid-pour: ignored, not clamped.
+        b = bottle()
+        b.note_marks(self.EMPTY, self.FULL)
+        b.update_fill_from_weight(35000)
+        settled = b.current_fill_ml
+        self.assertFalse(b.update_fill_from_weight(40000))
+        self.assertEqual(b.current_fill_ml, settled)
+
+    def test_the_marks_are_recorded_even_from_a_duplicate_frame(self):
+        # They are the scale everything else is measured against, so they are
+        # taken before the dedup check, not after it.
+        b = bottle()
+        b.add_sip(Sip(1.0, 155), weight_before=35287, weight_after=35047)
+        self.assertFalse(
+            b.add_sip(Sip(1.0, 155), weight_before=35287, weight_after=35047,
+                      mark_empty=self.EMPTY, mark_full=self.FULL),
+            "the replayed record is still a duplicate",
+        )
+        self.assertTrue(b.marks_known)
+
+    def test_marks_survive_restart(self):
+        b = bottle()
+        replay(b, GOOD_FRAMES[:3], with_marks=True)
+        asyncio.run(b.async_save())
+        b2 = bottle()
+        b2._store = b._store
+        asyncio.run(b2.async_load())
+        self.assertEqual((b2.mark_empty_raw, b2.mark_full_raw), (self.EMPTY, self.FULL))
+        self.assertAlmostEqual(b2.raw_per_ml, self.SCALE, places=4)
 
 
 class RefillFromFramesTest(unittest.TestCase):

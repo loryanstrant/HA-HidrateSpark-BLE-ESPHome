@@ -11,27 +11,46 @@ private address. HA never bonds with the bottle, so it can't resolve the
 rotation, and a coordinator pinned to one address would sit "device not in
 range" forever (issue #10). We therefore also watch for the bottle's stable
 advertised name and follow it to whatever address it is currently using.
+
+The bottle controls (find, glow colour, reminders, calibration) are also driven
+from here. Their settings live in the config entry's options so they survive a
+restart, and every one of them is written to the bottle by :mod:`ble`, never
+from an entity directly.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.dispatcher import async_dispatcher_send
+from homeassistant.util import dt as dt_util
 
+from . import protocol
 from .ble import BottleClient
 from .const import (
     CONF_ADDRESS,
     CONF_DEVICE_KEY,
+    CONF_FREQUENCY_MIN,
+    CONF_GLOW_ALWAYS,
+    CONF_GOAL_ML,
+    CONF_LIGHT,
     CONF_LOCAL_NAME,
+    CONF_MANAGE_REMINDERS,
+    CONF_SLEEP,
+    CONF_WAKE,
+    DEFAULT_LIGHT,
     DEFAULT_NAME_PREFIX,
+    DEFAULT_SLEEP,
+    DEFAULT_WAKE,
     DOMAIN,
+    OPTION_DEFAULTS,
 )
 from .state import BottleState, Sip
 
@@ -46,6 +65,23 @@ def _stable_name(*candidates: Optional[str]) -> Optional[str]:
         if name and name.lower().startswith(DEFAULT_NAME_PREFIX):
             return name
     return None
+
+
+def _seconds_of_day(value: Any, fallback: str) -> int:
+    """A stored "HH:MM:SS" option as seconds since midnight.
+
+    Parsed by hand rather than with a time helper so the same code runs under
+    the lightweight test stubs.
+    """
+    for candidate in (str(value or ""), fallback):
+        parts = candidate.split(":")
+        try:
+            hour, minute = int(parts[0]), int(parts[1])
+            second = int(parts[2]) if len(parts) > 2 else 0
+        except (IndexError, ValueError):
+            continue
+        return protocol.seconds_since_midnight(hour, minute, second)
+    return 0
 
 
 class HidrateSparkCoordinator:
@@ -83,6 +119,15 @@ class HidrateSparkCoordinator:
         self._connected = False
         self.last_error: Optional[str] = None
 
+        # The glow colour the bottle is holding, read back after each connect
+        # and after each successful write. None when it can't be read (older
+        # firmware, or not connected yet).
+        self._colour: Optional[str] = None
+        # One reminder sync at a time, with at most one more queued: changing
+        # several settings in a row should end in one schedule write, not five.
+        self._reminder_lock = asyncio.Lock()
+        self._reminder_queued = False
+
     @property
     def signal(self) -> str:
         return SIGNAL_UPDATE.format(entry_id=self.entry.entry_id)
@@ -94,6 +139,17 @@ class HidrateSparkCoordinator:
     @property
     def connected(self) -> bool:
         return self._connected
+
+    @property
+    def colour(self) -> Optional[str]:
+        """The bottle's glow colour, as last read from the bottle."""
+        return self._colour
+
+    @property
+    def can_set_colour(self) -> bool:
+        """Whether this bottle's firmware keeps a glow colour we can write."""
+        firmware = self._client.firmware if self._client is not None else None
+        return firmware is not None and firmware.can_set_colour
 
     # ---------------------------------------------------------------- lifecycle
 
@@ -112,6 +168,7 @@ class HidrateSparkCoordinator:
             on_device_info=self._handle_device_info,
             ble_device_provider=self._get_ble_device,
             anchor_exists=lambda: self.state.weight_full_raw is not None,
+            on_ready=self._handle_ready,
         )
 
         # Wake the BLE loop whenever HA sees a fresh advertisement for the
@@ -224,11 +281,13 @@ class HidrateSparkCoordinator:
     async def _handle_sip(
         self,
         timestamp: float,
-        volume_ml: int,
+        volume_ml: float,
         _total_reported_pct: int,
         rejected: bool = False,
         weight_before: int = 0,
         weight_after: int = 0,
+        mark_empty: int = 0,
+        mark_full: int = 0,
     ) -> None:
         sip = Sip(timestamp=timestamp, volume_ml=volume_ml)
         if self.state.add_sip(
@@ -236,9 +295,18 @@ class HidrateSparkCoordinator:
             rejected=rejected,
             weight_before=weight_before,
             weight_after=weight_after,
+            mark_empty=mark_empty,
+            mark_full=mark_full,
         ):
             await self.state.async_save()
             self._notify()
+            # Keep the bottle's own idea of today's total current, so its pace
+            # reminders are measured against the real figure. One write.
+            if self.option(CONF_MANAGE_REMINDERS) and self._client is not None:
+                try:
+                    await self._client.async_write_day_total(self.state.total_today_ml)
+                except Exception as err:  # noqa: BLE001 — a reminder is not a sip
+                    _LOGGER.debug("could not send today's total to the bottle: %s", err)
         elif sip.rejected:
             # Counted for nothing, but it went into the dedup window, so the
             # window has to be persisted or the bottle replays it as new.
@@ -290,6 +358,140 @@ class HidrateSparkCoordinator:
         # calibration anchor exists (update_fill_from_weight returns False once
         # an anchor is set and fill is unchanged, but it still records the
         # latest stable raw reading).
+        self._notify()
+
+    async def _handle_ready(self) -> None:
+        """Run once per connection, as soon as the bottle is answering.
+
+        Two jobs: wipe the leftover glow schedule the old 13-step handshake
+        wrote (once per bottle, ever), and bring the bottle in line with the
+        reminder settings if reminders are switched on.
+        """
+        client = self._client
+        if client is None:
+            return
+        if not self.state.schedule_cleared:
+            try:
+                await client.async_clear_schedule()
+            except Exception as err:  # noqa: BLE001 — retried on the next connect
+                _LOGGER.warning("could not clear the bottle's glow schedule: %s", err)
+            else:
+                self.state.schedule_cleared = True
+                await self.state.async_save()
+        self._colour = await client.async_read_colour()
+        if self.option(CONF_MANAGE_REMINDERS):
+            await self.async_sync_reminders()
+        self._notify()
+
+    # -------------------------------------------------------- bottle controls
+
+    def option(self, key: str) -> Any:
+        """A control's current setting, from the entry options."""
+        return self.entry.options.get(key, OPTION_DEFAULTS.get(key))
+
+    async def async_set_option(self, key: str, value: Any) -> None:
+        """Store a control's setting and push the consequences to the bottle."""
+        if self.option(key) == value:
+            return
+        self.hass.config_entries.async_update_entry(
+            self.entry, options={**self.entry.options, key: value}
+        )
+        self._notify()
+        if key == CONF_MANAGE_REMINDERS and not value:
+            # Switched off: take our schedule back off the bottle rather than
+            # leaving it glowing to a schedule nothing is maintaining.
+            await self._run_on_bottle(
+                "clear the glow schedule", lambda client: client.async_clear_schedule()
+            )
+            return
+        if self.option(CONF_MANAGE_REMINDERS):
+            await self.async_sync_reminders()
+
+    def _glow_settings(self) -> protocol.GlowSettings:
+        light = protocol.LIGHTS.get(
+            str(self.option(CONF_LIGHT)), protocol.LIGHTS[DEFAULT_LIGHT]
+        )
+        return protocol.GlowSettings(
+            goal_ml=float(self.option(CONF_GOAL_ML) or 0),
+            wake_s=_seconds_of_day(self.option(CONF_WAKE), DEFAULT_WAKE),
+            sleep_s=_seconds_of_day(self.option(CONF_SLEEP), DEFAULT_SLEEP),
+            frequency_min=int(self.option(CONF_FREQUENCY_MIN) or 0),
+            light=light,
+            always=bool(self.option(CONF_GLOW_ALWAYS)),
+            # Glow on every sip is left off: it is the one setting of theirs that
+            # has never been seen working on a PRO, so it is not offered.
+            on_sip=False,
+            on_goal=True,
+        )
+
+    @staticmethod
+    def _now_seconds() -> int:
+        """Seconds since local midnight — the only clock the bottle gets."""
+        now = dt_util.now()
+        return protocol.seconds_since_midnight(now.hour, now.minute, now.second)
+
+    async def async_sync_reminders(self) -> None:
+        """Write the whole reminder schedule, coalescing rapid changes."""
+        if self._reminder_queued:
+            return
+        self._reminder_queued = True
+        async with self._reminder_lock:
+            self._reminder_queued = False
+            client = self._client
+            if client is None or not client.connected:
+                # Nothing to do: the next connection syncs from _handle_ready.
+                return
+            try:
+                await client.async_write_reminders(
+                    self._glow_settings(),
+                    self.state.total_today_ml,
+                    self._now_seconds(),
+                )
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.warning("could not write the drink reminders: %s", err)
+
+    async def _run_on_bottle(self, what: str, action) -> None:
+        """Run one bottle command, turning a failure into a user-facing error."""
+        client = self._client
+        if client is None or not client.connected:
+            raise HomeAssistantError(f"{self.name} is not connected")
+        try:
+            await action(client)
+        except HomeAssistantError:
+            raise
+        except Exception as err:  # noqa: BLE001 — surfaced to whoever pressed it
+            raise HomeAssistantError(f"could not {what}: {err}") from err
+
+    async def async_find(self) -> None:
+        """Make the bottle glow now, in the chosen style, so it can be found."""
+        light = protocol.LIGHTS.get(
+            str(self.option(CONF_LIGHT)), protocol.LIGHTS[DEFAULT_LIGHT]
+        )
+        await self._run_on_bottle(
+            "make the bottle glow", lambda client: client.async_find(light)
+        )
+
+    async def async_calibrate_empty(self) -> None:
+        """Tell the bottle it is empty right now."""
+        await self._run_on_bottle(
+            "set the empty mark", lambda client: client.async_calibrate_empty()
+        )
+
+    async def async_calibrate_full(self) -> None:
+        """Tell the bottle it is full right now."""
+        await self._run_on_bottle(
+            "set the full mark", lambda client: client.async_calibrate_full()
+        )
+
+    async def async_set_colour(self, colour: str) -> None:
+        """Set the bottle's glow colour and read back what stuck."""
+        client = self._client
+        if client is None or not client.connected:
+            raise HomeAssistantError(f"{self.name} is not connected")
+        try:
+            self._colour = await client.async_set_colour(colour)
+        except Exception as err:  # noqa: BLE001
+            raise HomeAssistantError(f"could not set the glow colour: {err}") from err
         self._notify()
 
     @callback

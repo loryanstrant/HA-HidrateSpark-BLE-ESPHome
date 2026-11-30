@@ -168,6 +168,13 @@ def install():
     core.callback = lambda f: f
     core.CALLBACK_TYPE = object
 
+    exc = _mod("homeassistant.exceptions")
+
+    class HomeAssistantError(Exception):
+        ...
+
+    exc.HomeAssistantError = HomeAssistantError
+
     _mod("homeassistant.components")
     bt = _mod("homeassistant.components.bluetooth")
     bt.BluetoothServiceInfoBleak = ServiceInfo
@@ -190,7 +197,18 @@ def install():
     _mod("homeassistant.data_entry_flow").FlowResult = dict
     const = _mod("homeassistant.const")
     const.CONF_ADDRESS = "address"
-    const.Platform = enum.Enum("Platform", {"BINARY_SENSOR": "binary_sensor", "SENSOR": "sensor"})
+    const.Platform = enum.Enum(
+        "Platform",
+        {
+            "BINARY_SENSOR": "binary_sensor",
+            "BUTTON": "button",
+            "NUMBER": "number",
+            "SELECT": "select",
+            "SENSOR": "sensor",
+            "SWITCH": "switch",
+            "TIME": "time",
+        },
+    )
 
     _mod("homeassistant.helpers.config_validation").positive_int = int
     dr = _mod("homeassistant.helpers.device_registry")

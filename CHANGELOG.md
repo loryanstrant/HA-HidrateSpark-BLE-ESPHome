@@ -1,5 +1,71 @@
 # Changelog
 
+## What's new in v0.4.0
+Your bottle has been telling us exactly how much water left it, in every single message, and
+this integration was throwing that away and estimating instead. Now it reads it. Water
+amounts are about **nine times more precise**, "Current fill" is right from the first sip
+instead of after days of learning your bottle, and sips land on the day they actually
+happened.
+
+The same work turned up something else. Every time the integration connected, it wrote
+thirteen fixed commands to your bottle that it had inherited from another project. Those
+commands are not a handshake and were never needed: they are **somebody else's drink
+reminder schedule** — a stranger's daily target, a clock stuck at 15:18, and seven reminders
+between 08:40 and 20:20. This release clears them off your bottle, once, and then leaves the
+bottle alone unless you ask for reminders.
+
+And since the integration now knows how to talk to the bottle properly, it can do more than
+listen: find your bottle, change its glow colour, set your own drink reminders, and set its
+empty and full marks.
+
+### Added
+- **Find bottle** — a button that makes the bottle light up, for when it is behind a cushion.
+- **Glow colour** — pick from the bottle's eight colours. The integration writes the colour,
+  reads it back, and tells you if it did not stick. Not available on every firmware.
+- **Drink reminders you control** — a daily target, how often to remind you, and the hours to
+  do it between. Off by default; nothing is written to the bottle until you switch them on.
+- **Set empty mark / Set full mark** — tell the bottle it is empty, or full, right now. These
+  are **hidden until you enable them** in the entity settings, because calibrating at the
+  wrong moment makes every later measurement worse.
+- `docs/PROTOCOL.md`, documenting the frame layout, the commands and the schedule rows in
+  prose, plus two decision records
+  ([ADR-0002](docs/decisions/0002-correct-the-sip-frame-decode.md),
+  [ADR-0003](docs/decisions/0003-write-to-the-bottle.md)).
+
+### Fixed
+- **Sip amounts are about nine times more precise.** They were rounded to the nearest whole
+  percent of the bottle — about 6 mL on a 621 mL bottle. They now come from the bottle's own
+  calibrated empty and full marks, which it sends with every sip: about 0.65 mL.
+- **"Current fill" is right immediately.** It used to need roughly 250 mL of sips before the
+  integration trusted the scale it had learned for your bottle. The bottle's own marks are
+  used instead, and the learned scale is kept only as a fallback for bottles whose messages
+  do not carry them.
+- **Sips are dated when they happened**, not when the bottle got round to telling us. A batch
+  that syncs after the bottle has been away from home now lands on the right days. The value
+  that was being read as a timestamp was not one — it was half of the empty mark.
+- **Your bottle is no longer given a stranger's reminder schedule on every connect.** The
+  thirteen inherited commands are gone, and the schedule they left behind is wiped once.
+- **A corrupt frame can no longer be counted as a drink.** The frame that logged a phantom
+  621 mL at one in the morning now works out to no water at all, because both of its
+  readings sit below its own empty mark. The existing safety checks are all still in place.
+- The documented sip de-duplication window was wrong: it is 5 seconds and 0.5 mL, not ±2 s.
+- A setup message showed as a raw code (`name_unavailable`) when a bottle had not advertised
+  its name yet. It now reads as a sentence.
+
+### Upgrade notes
+- **Nothing to do.** Existing bottles keep their device, entities and history.
+- **Totals already recorded are not recalculated.** The better maths applies to new sips.
+- **The one-time wipe happens on the first connect after upgrading** and clears any reminder
+  schedule the bottle was holding — including one you set with the official phone app. Turn
+  **Drink reminders** on if you want the bottle glowing at your times.
+- **The calibrate buttons are hidden** until you enable them under the device's entity
+  settings.
+- Glow colour and calibration depend on your bottle's firmware family. Where a bottle cannot
+  do one of them, the control shows as unavailable and the log says why, rather than
+  pretending it worked.
+- The glow, colour and calibrate commands have not yet been confirmed against every firmware.
+  Please report your model, firmware and what happened.
+
 ## What's new in v0.3.0
 Experimental PRO 2 support, better connection recovery and more reliable refill tracking.
 Big thanks to **[kbaker827](https://github.com/kbaker827)** for
