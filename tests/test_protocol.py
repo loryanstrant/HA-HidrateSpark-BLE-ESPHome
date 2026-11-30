@@ -72,10 +72,6 @@ class SipFrameTest(unittest.TestCase):
         self.assertAlmostEqual(protocol.amount_ml(p, 621), 240 / 949 * 621, places=6)
         self.assertAlmostEqual(protocol.amount_ml(p, 621), 157.0495, places=4)
 
-    def test_fill_is_where_the_level_stopped(self):
-        p = protocol.parse_packet(REAL_FRAME)
-        self.assertAlmostEqual(protocol.fill_ml(p, 621), 370 / 949 * 621, places=6)
-
     def test_a_level_that_rose_is_a_negative_amount(self):
         p = protocol.Packet(1, True, 0, 0, 34677, 35626, 35000, 35200)
         self.assertLess(protocol.amount_ml(p, 621), 0)
@@ -275,16 +271,6 @@ class ColourTest(unittest.TestCase):
     def test_a_colour_we_did_not_set_has_no_name(self):
         self.assertIsNone(protocol.colour_name(struct.pack("<HH", 0x1234, 0x5678)))
         self.assertIsNone(protocol.colour_name(b"\x01\x02"))
-
-
-class ChargeStateTest(unittest.TestCase):
-    def test_the_bits(self):
-        self.assertEqual(protocol.charge_state(b"\x00\x20"), "charging")
-        self.assertEqual(protocol.charge_state(b"\x00\x10"), "charged")
-        self.assertEqual(protocol.charge_state(b"\x00\x00"), "not_charging")
-
-    def test_a_truncated_read_says_nothing(self):
-        self.assertIsNone(protocol.charge_state(b"\x00"))
 
 
 def glow(**kw):

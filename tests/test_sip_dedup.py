@@ -119,8 +119,8 @@ class FrameIdentityTest(unittest.TestCase):
     def _add(self, bottle, ts, volume=157.05):
         return bottle.add_sip(
             Sip(timestamp=ts, volume_ml=volume),
-            weight_before=self.LEVELS[0],
-            weight_after=self.LEVELS[1],
+            level_start=self.LEVELS[0],
+            level_stop=self.LEVELS[1],
             mark_empty=self.MARKS[0],
             mark_full=self.MARKS[1],
         )
@@ -145,7 +145,7 @@ class FrameIdentityTest(unittest.TestCase):
         self.assertTrue(
             b.add_sip(
                 Sip(timestamp=ts + 600, volume_ml=160.32),
-                weight_before=35047, weight_after=34805,
+                level_start=35047, level_stop=34805,
                 mark_empty=self.MARKS[0], mark_full=self.MARKS[1],
             )
         )

@@ -49,6 +49,7 @@ from .const import (
     CHAR_WEIGHT,
     DEVICE_INFO_CHARS,
     DRAIN_BYTE,
+    GATT_READ_TIMEOUT_S,
     KEEPALIVE_INTERVAL_S,
     KEEPALIVE_MAX_FAILURES,
     MAX_IDENTICAL_SIP_FRAMES,
@@ -326,7 +327,9 @@ class BottleClient:
         self._device_info_read = False
         # Battery: read once, then subscribe for change notifications.
         try:
-            data = await client.read_gatt_char(CHAR_BATTERY_LEVEL)
+            data = await self._read_bounded(
+                client, CHAR_BATTERY_LEVEL, "reading the battery level"
+            )
             if data:
                 pct = data[0]
                 _LOGGER.debug("battery: %d%%", pct)
@@ -488,14 +491,14 @@ class BottleClient:
 
         uuid = CHAR_SETTINGS if firmware.is_steel else CHAR_GLOW_COLOUR
         build = protocol.colour_settings if firmware.is_steel else protocol.glow_colour_bytes
-        current = bytes(await client.read_gatt_char(uuid))
+        current = await self._read_bounded(client, uuid, "reading the current colour")
         payload = build(current, colour)  # raises if the length is wrong
         await self._write(uuid, payload)
-        readback = bytes(await client.read_gatt_char(uuid))
+        readback = await self._read_bounded(client, uuid, "reading the colour back")
         if readback != payload:
             raise RuntimeError(
-                f"colour write did not stick: wrote {len(payload)} bytes, "
-                f"read back {len(readback)}"
+                f"the bottle did not keep the {colour} colour: wrote "
+                f"{payload.hex()}, read back {readback.hex()}"
             )
         name = protocol.colour_name(readback)
         _LOGGER.info("glow colour set to %s", name or colour)
@@ -513,7 +516,9 @@ class BottleClient:
         if not self._has_char(client, uuid):
             return None
         try:
-            return protocol.colour_name(await client.read_gatt_char(uuid))
+            return protocol.colour_name(
+                await self._read_bounded(client, uuid, "reading the glow colour")
+            )
         except Exception as err:  # noqa: BLE001 — a refused read is not a fault
             _LOGGER.debug("glow colour unreadable: %s", err)
             return None
@@ -549,6 +554,27 @@ class BottleClient:
         _LOGGER.info("cleared the glow schedule on the bottle")
 
     # ------------------------------------------------------------ GATT helpers
+
+    @staticmethod
+    async def _read_bounded(client: BleakClient, uuid: str, doing: str) -> bytes:
+        """Every read from the bottle, with a deadline on it.
+
+        Bleak puts no timeout on a characteristic read, so a bottle that holds
+        the link open while answering nothing leaves the read pending for ever —
+        and with it whatever is waiting on it. On the connect path that is the
+        session itself: the keepalive and the stale-session watchdog only start
+        once these reads are done, so a wedged read would stop the very recovery
+        that is meant to rebuild the connection.
+        """
+        try:
+            return bytes(
+                await asyncio.wait_for(client.read_gatt_char(uuid), GATT_READ_TIMEOUT_S)
+            )
+        except asyncio.TimeoutError as err:
+            raise RuntimeError(
+                f"the bottle stopped answering while {doing} "
+                f"(waited {GATT_READ_TIMEOUT_S:.0f}s)"
+            ) from err
 
     @staticmethod
     def _has_char(client: BleakClient, uuid: str) -> bool:
@@ -601,7 +627,7 @@ class BottleClient:
             if not self._has_char(client, uuid):
                 continue
             try:
-                raw = await client.read_gatt_char(uuid)
+                raw = await self._read_bounded(client, uuid, f"reading its {key}")
             except Exception as err:  # noqa: BLE001
                 _LOGGER.debug("device info %s unreadable: %s", key, err)
                 continue
@@ -895,14 +921,16 @@ class BottleClient:
         self._last_rx = time.monotonic()
         if not self._connected or self._stop.is_set():
             return
-        if len(data) < 2:
-            return
         # The full 16-bit big-endian value is the weight; it rises as the bottle
         # fills. There is no reliable orientation flag, so a trustworthy "upright
         # & settled" reading is identified purely by stability: N consecutive
         # samples within tolerance. Frames emitted while the bottle is moved jump
-        # around and never form a streak, so they are filtered out here.
-        raw = (data[0] << 8) | data[1]
+        # around and never form a streak, so they are filtered out here. The
+        # decode itself lives in protocol.py, which is where every other field
+        # the bottle sends is decoded and tested.
+        raw = protocol.weight_reading(data)
+        if raw is None:
+            return
         _LOGGER.debug("weight frame raw=%s (u16=%d)", data.hex(), raw)
 
         if (

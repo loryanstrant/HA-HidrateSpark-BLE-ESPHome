@@ -21,7 +21,9 @@ empty and full marks.
 ### Added
 - **Find bottle** — a button that makes the bottle light up, for when it is behind a cushion.
 - **Glow colour** — pick from the bottle's eight colours. The integration writes the colour,
-  reads it back, and tells you if it did not stick. Not available on every firmware.
+  reads it back, and tells you if it did not stick. A bottle that goes quiet part-way through
+  gives up after a few seconds and says so, rather than leaving the control spinning. Not
+  available on every firmware.
 - **Drink reminders you control** — a daily target, how often to remind you, and the hours to
   do it between. Off by default; nothing is written to the bottle until you switch them on.
   The bottle has no clock of its own, so it is told the time whenever the schedule is written
@@ -53,6 +55,14 @@ empty and full marks.
 - The documented sip de-duplication window was wrong: it is 5 seconds and 0.5 mL, not ±2 s.
 - A setup message showed as a raw code (`name_unavailable`) when a bottle had not advertised
   its name yet. It now reads as a sentence.
+- **A bottle that goes quiet while connected is given up on, instead of hanging.** Nothing
+  the integration asks the bottle for now waits indefinitely for an answer, so a bottle that
+  stays connected but stops replying is reconnected to as it always should have been.
+
+### Internal
+- Nothing you can see changes here: unused decode helpers were deleted rather than left
+  looking live, and the four readings the bottle sends with every sip now go by the same names
+  everywhere in the code. Saved state is read back unchanged.
 
 ### Upgrade notes
 - **Nothing to do.** Existing bottles keep their device, entities and history.

@@ -12,6 +12,7 @@ Run: python3 tests/test_never_write.py
 import asyncio
 import sys
 import unittest
+from unittest import mock
 from unittest.mock import AsyncMock
 
 import ha_full_stub as stub
@@ -240,6 +241,42 @@ class EveryControlTest(unittest.TestCase):
         c._client = g
         with self.assertRaises(RuntimeError):
             asyncio.run(c.async_set_colour("white"))
+
+    def test_a_bottle_that_goes_quiet_mid_colour_gives_up(self):
+        # Verifying the colour means reading it back. A bottle that takes the
+        # write and then stops answering would leave that read pending with no
+        # deadline, and the control would never come back at all.
+        c = make_client()
+        g = FakeGatt(reads={const.CHAR_GLOW_COLOUR: bytes(4)})
+        reads = []
+
+        async def go_quiet(uuid):
+            reads.append(uuid)
+            if len(reads) > 1:
+                await asyncio.Event().wait()  # never answers
+            return bytearray(g.reads[uuid])
+
+        g.read_gatt_char = go_quiet
+        c._client = g
+        with mock.patch.object(ble, "GATT_READ_TIMEOUT_S", 0.01):
+            with self.assertRaises(RuntimeError) as caught:
+                asyncio.run(c.async_set_colour("white"))
+        self.assertIn("stopped answering", str(caught.exception))
+
+    def test_a_quiet_bottle_does_not_wedge_the_connection(self):
+        # Reading the colour back runs on every connect, before the keepalive
+        # and stale-session watchdogs start. An unbounded read there would hang
+        # the session for good — the recovery that would rebuild it never runs.
+        c = make_client()
+        g = FakeGatt(reads={const.CHAR_GLOW_COLOUR: bytes(4)})
+
+        async def never_answers(_uuid):
+            await asyncio.Event().wait()
+
+        g.read_gatt_char = never_answers
+        c._client = g
+        with mock.patch.object(ble, "GATT_READ_TIMEOUT_S", 0.01):
+            self.assertIsNone(asyncio.run(c.async_read_colour()))
 
     def test_calibration_is_refused_on_a_firmware_that_never_had_it(self):
         # Calibration arrived at major 8. Below that the bytes mean something

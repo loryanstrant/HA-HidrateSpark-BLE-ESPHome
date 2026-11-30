@@ -81,7 +81,6 @@ CHAR_CAP: Final = CHAR_DEBUG
 CHAR_GLOW_NOW: Final = "a1d9a5bf-f5d8-49f3-a440-e6bf27440cb0"
 CHAR_GLOW_COLOUR: Final = "b810e826-cf05-4b46-a725-07bc0fa2e5d9"
 CHAR_SETTINGS: Final = "31fb5b6c-0166-4c97-ba1d-bf0a82fbbcb6"
-CHAR_SERIAL_NUMBER: Final = "00002a25-0000-1000-8000-00805f9b34fb"
 
 # BLE: characteristics this integration must never write to. CAPACITY and
 # RUNNING_TOTAL hold the bottle's own idea of its size and total, and the two
@@ -190,7 +189,8 @@ CONF_WAKE: Final = "wake"
 CONF_SLEEP: Final = "sleep"
 CONF_LIGHT: Final = "light"
 CONF_GLOW_ALWAYS: Final = "glow_always"
-CONF_GLOW_COLOUR: Final = "glow_colour"
+# There is deliberately no option for the glow colour: the colour lives on the
+# bottle, so it is read from it and written to it rather than held here.
 
 DEFAULT_MANAGE_REMINDERS: Final = False
 DEFAULT_GOAL_ML: Final = 2000
@@ -214,5 +214,9 @@ OPTION_DEFAULTS: Final[dict[str, object]] = {
     CONF_GLOW_ALWAYS: DEFAULT_GLOW_ALWAYS,
 }
 
-# How long to wait for a glow-colour read-back to confirm a write.
-COLOUR_VERIFY_TIMEOUT_S: Final = 5.0
+# How long to wait for any read from the bottle. Bleak puts no deadline on a
+# characteristic read, and a bottle that holds the link open while answering
+# nothing would otherwise leave the read — and whatever is waiting on it —
+# pending for ever. On the connect path that is the whole session: the keepalive
+# and stale-session watchdogs only start once the post-connect reads are done.
+GATT_READ_TIMEOUT_S: Final = 5.0

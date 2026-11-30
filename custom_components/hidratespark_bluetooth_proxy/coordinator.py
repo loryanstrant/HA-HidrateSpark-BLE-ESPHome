@@ -321,17 +321,24 @@ class HidrateSparkCoordinator:
         volume_ml: float,
         _total_reported_pct: int,
         rejected: bool = False,
-        weight_before: int = 0,
-        weight_after: int = 0,
+        level_start: int = 0,
+        level_stop: int = 0,
         mark_empty: int = 0,
         mark_full: int = 0,
     ) -> None:
+        """Store one sip the bottle handed over.
+
+        ``level_start``/``level_stop`` are the bottle's own sensor readings
+        either side of the drink and ``mark_empty``/``mark_full`` its calibrated
+        empty and full marks — the scale those readings are measured against.
+        All four are 0 on a frame that carried none.
+        """
         sip = Sip(timestamp=timestamp, volume_ml=volume_ml)
         if self.state.add_sip(
             sip,
             rejected=rejected,
-            weight_before=weight_before,
-            weight_after=weight_after,
+            level_start=level_start,
+            level_stop=level_stop,
             mark_empty=mark_empty,
             mark_full=mark_full,
         ):

@@ -1,9 +1,11 @@
 # The bottle's Bluetooth protocol
 
-What a HidrateSpark bottle sends, and what it accepts. Everything described
-here is implemented in `custom_components/hidratespark_bluetooth_proxy/protocol.py`,
-which imports neither Home Assistant nor bleak, so every field and every command
-in this document is covered by `tests/test_protocol.py` without a bottle present.
+What a HidrateSpark bottle sends, and what it accepts. Everything the
+integration reads or writes is implemented in
+`custom_components/hidratespark_bluetooth_proxy/protocol.py`, which imports
+neither Home Assistant nor bleak, so every field and every command it uses is
+covered by `tests/test_protocol.py` without a bottle present. One section below
+(charge state) records bytes the integration does **not** read, and says so.
 
 ## Provenance
 
@@ -116,11 +118,12 @@ sips, issue #11) ≈ 597 mL, within measurement error of the 621 mL bottle.
 ```python
 share(level) = clamp((level - low) / (high - low), 0, 1)
 amount_ml    = (share(start) - share(stop)) * size_ml
-fill_ml      =  share(stop)                * size_ml
 ```
 
-For the frame above: (610 − 370) ÷ 949 × 621 = **157.05 mL**, and the bottle was
-left holding 242.1 mL.
+For the frame above: (610 − 370) ÷ 949 × 621 = **157.05 mL**. The same shares
+would give how full the bottle was left (`share(stop) × size_ml` = 242.1 mL),
+but the fill level is not taken from here: it comes from the live weight
+readings, which keep moving between sips.
 
 Three consequences worth stating plainly:
 
@@ -154,8 +157,9 @@ look like one record repeating forever.
 ## Live weight
 
 `CHAR_WEIGHT` streams a 16-bit **big-endian** value — the whole value is the
-reading. An earlier assumption that the high byte held an orientation flag was
-wrong: on legacy-firmware bottles the high byte rises with the weight.
+reading (`protocol.weight_reading`). An earlier assumption that the high byte
+held an orientation flag was wrong: on legacy-firmware bottles the high byte
+rises with the weight.
 
 A reading is believed only when it sits inside the bottle's own marks, plus a
 10% margin either side (`MARK_MARGIN`). Outside that the bottle is on the
@@ -164,8 +168,11 @@ move the fill level.
 
 ## Charge state
 
-Read from the second byte of `CHAR_DEBUG`: bit `0x20` means charging, bit `0x10`
-means charged, neither means not charging.
+**Not read by this integration** — recorded here so the bytes are not lost, not
+because anything uses them. The second byte of `CHAR_DEBUG` carries them: bit
+`0x20` means charging, bit `0x10` means charged, neither means not charging.
+There is no charging sensor, and adding one would be a new entity rather than a
+fix, so nothing decodes this.
 
 ## Firmware families
 
@@ -235,7 +242,12 @@ A colour is a **pair** of 16-bit RGB565 values written little-endian (`<HH`):
 On Steel firmware the pair is the **last four** of the six `SETTINGS` bytes; the
 first two are the size the bottle believes it is and are written back exactly as
 read. A colour write is read back and verified; a colour that does not stick is
-reported, not assumed.
+reported, not assumed. Every read of the bottle — these two, the battery, the
+device information and the colour read on connect — is bounded by
+`GATT_READ_TIMEOUT_S`. Bleak puts no deadline on a characteristic read, so a
+bottle that holds the link open while answering nothing would otherwise leave
+the read pending for ever; on the connect path that would wedge the session
+before the keepalive and stale-session watchdogs ever start.
 
 ### The twelve schedule rows
 

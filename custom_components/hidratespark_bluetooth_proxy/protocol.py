@@ -90,16 +90,6 @@ def amount_ml(packet: Packet, size_ml: float) -> float:
     return 0.0 if math.isnan(amount) else amount
 
 
-def fill_ml(packet: Packet, size_ml: float) -> float:
-    """How much water the bottle was left holding after this sip."""
-    return level_share(packet.stop, packet.low, packet.high) * size_ml
-
-
-def is_empty_record(packet: Packet, size_ml: float) -> bool:
-    """A record the bottle sends when it has nothing to hand over."""
-    return amount_ml(packet, size_ml) == 0 and packet.unused == 0 and packet.seconds_ago == 0
-
-
 def marks_usable(packet: Packet) -> bool:
     """Whether this frame's empty/full marks can be trusted as a scale."""
     return packet.complete and packet.high > packet.low >= 0
@@ -193,26 +183,6 @@ def history_command(firmware: Firmware | None) -> bytes:
 def acknowledge_command() -> bytes:
     """Sent after each saved sip on the firmwares that wait for it."""
     return b"\x33"
-
-
-# --------------------------------------------------------------------------- #
-# Charge state
-# --------------------------------------------------------------------------- #
-
-CHARGING_BIT: Final = 0x20
-CHARGED_BIT: Final = 0x10
-
-
-def charge_state(data: bytes) -> str | None:
-    """"charging", "charged" or "not_charging" from the COMMANDS read."""
-    data = bytes(data)
-    if len(data) < 2:
-        return None
-    if data[1] & CHARGING_BIT:
-        return "charging"
-    if data[1] & CHARGED_BIT:
-        return "charged"
-    return "not_charging"
 
 
 # --------------------------------------------------------------------------- #
